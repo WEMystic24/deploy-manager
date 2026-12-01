@@ -24,6 +24,23 @@
     .sum-chip.err .n { color: var(--danger); }
     .sum-chip.total .n { color: var(--primary); }
 
+    .sum-chip.mem .n { font-size: 15px; }
+    .mem-chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 12px; color: var(--text-sub); white-space: nowrap;
+      background: #eef2f7; border: 1px solid #e3e8ef; border-radius: 10px; padding: 2px 9px;
+    }
+    .mem-chip.warn { color: #b45309; background: #fff7ed; border-color: #fed7aa; }
+    .mem-chip.danger { color: #b91c1c; background: #fef2f2; border-color: #fecaca; }
+    .mem-chip.err { color: var(--danger); }
+    .mem-bar {
+      width: 54px; height: 6px; border-radius: 4px; background: #d9e1ea;
+      overflow: hidden; display: inline-block; vertical-align: middle;
+    }
+    .mem-bar b { display: block; height: 100%; background: var(--success); }
+    .mem-chip.warn .mem-bar b { background: var(--warn); }
+    .mem-chip.danger .mem-bar b { background: var(--danger); }
+
     .svc-group {
       background: var(--panel); border: 1px solid var(--border);
       border-radius: 10px; box-shadow: var(--shadow);
@@ -170,6 +187,60 @@
       + '</div>';
   }
 
+  // ---------------- 服务器内存使用情况（MB）：已用 / 剩余 ----------------
+  var MEM = {};   // serverId -> {ok,totalMb,usedMb,freeMb,usedPercent} 或 {ok:false,message}
+
+  function fmtMem(mb) {
+    if (mb === null || mb === undefined || isNaN(mb)) return '-';
+    return mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB' : Math.round(mb) + ' MB';
+  }
+
+  /** 服务器分组标题里的内存小条：已用 / 剩余 + 使用率进度条（≥70% 橙色、≥85% 红色） */
+  function memChipHtml(serverId) {
+    var m = MEM[serverId];
+    if (!m) return '<span class="mem-chip">内存读取中…</span>';
+    if (m.ok === false) return '<span class="mem-chip err" title="' + escapeHtml(m.message || '读取失败') + '">内存读取失败</span>';
+    var pct = Math.max(0, Math.min(100, Number(m.usedPercent) || 0));
+    var cls = pct >= 85 ? 'danger' : (pct >= 70 ? 'warn' : '');
+    return '<span class="mem-chip ' + cls + '" title="总内存 ' + fmtMem(m.totalMb) + '，使用率 ' + pct + '%">'
+      + '内存 已用 ' + fmtMem(m.usedMb) + ' · 剩余 ' + fmtMem(m.freeMb)
+      + '<i class="mem-bar"><b style="width:' + pct.toFixed(1) + '%"></b></i></span>';
+  }
+
+  /** 顶部概览的总体内存：把所有可读服务器的总量/已用求和 */
+  function memSummaryHtml() {
+    var total = 0, used = 0, n = 0;
+    Object.keys(MEM).forEach(function (k) {
+      var m = MEM[k];
+      if (m && m.ok !== false && m.totalMb > 0) { total += m.totalMb; used += m.usedMb; n++; }
+    });
+    if (!n) return '';
+    var free = Math.max(0, total - used);
+    var pct = total > 0 ? Math.round(used * 100 / total) : 0;
+    return '<div class="sum-chip mem"><div><div class="n">' + fmtMem(used) + ' / ' + fmtMem(free)
+      + '</div><div class="l">内存 已用 / 剩余（' + pct + '%）</div></div></div>';
+  }
+
+  /** 拉取（或刷新）所有已展示服务器的内存，完成后重绘看板。
+   *  加在途标记：服务器连不上时单次请求可能要等连接超时，避免自动刷新叠加请求。 */
+  var memLoading = false;
+  function loadMemories() {
+    var servers = [], seen = {};
+    ALL.forEach(function (it) {
+      if (it.server && it.server.id && !seen[it.server.id]) { seen[it.server.id] = 1; servers.push(it.server); }
+    });
+    if (!servers.length || memLoading) return Promise.resolve();
+    memLoading = true;
+    return Promise.all(servers.map(function (s) {
+      return getJson('/api/servers/' + encodeURIComponent(s.id) + '/memory')
+        .then(function (m) { MEM[s.id] = m || { ok: false }; })
+        .catch(function (e) { MEM[s.id] = { ok: false, message: (e && e.message) || '读取失败' }; });
+    })).then(function () {
+      memLoading = false;
+      renderBoard();
+    }).catch(function () { memLoading = false; });
+  }
+
   function renderBoard() {
     var board = document.getElementById('board');
     if (!ALL.length) {
@@ -194,6 +265,7 @@
       html += '<section class="svc-group">'
         + '<div class="svc-group-head"><span>' + escapeHtml(s.name) + '</span>'
         + '<span class="meta">' + escapeHtml(s.username || '') + '@' + escapeHtml(s.host || '') + ':' + (s.port || 22) + '</span>'
+        + memChipHtml(s.id)
         + '<span class="cnt">运行中 ' + running + ' / ' + total + '</span></div>'
         + '<div class="svc-grid">' + items.map(tileHtml).join('') + '</div></section>';
     });
@@ -208,7 +280,8 @@
       '<div class="sum-chip total"><div><div class="n">' + ALL.length + '</div><div class="l">服务总数</div></div></div>'
       + '<div class="sum-chip run"><div><div class="n">' + run + '</div><div class="l">运行中</div></div></div>'
       + '<div class="sum-chip stop"><div><div class="n">' + stop + '</div><div class="l">已停止</div></div></div>'
-      + '<div class="sum-chip err"><div><div class="n">' + err + '</div><div class="l">异常/连接失败</div></div></div>';
+      + '<div class="sum-chip err"><div><div class="n">' + err + '</div><div class="l">异常/连接失败</div></div></div>'
+      + memSummaryHtml();
 
     // 绑定每卡片的操作按钮
     Array.prototype.forEach.call(board.querySelectorAll('.svc-tile'), function (tile) {
@@ -264,6 +337,9 @@
   }
 
   function loadBoard() {
+    // 重新加载时清空，避免「刷新状态」导致卡片重复累加
+    ALL = [];
+    MEM = {};
     document.getElementById('board').innerHTML = '<div class="board-loading">加载中…</div>';
     // 单服务器模式：只加载该服务器的发布配置
     if (ONLY_ID) {
@@ -281,6 +357,7 @@
           });
           renderBoard();
           refreshAllStatus();
+          loadMemories();
         }).catch(function (e) {
           document.getElementById('board').innerHTML = '<div class="board-empty">加载失败：' + escapeHtml(e && e.message || e) + '</div>';
         });
@@ -302,7 +379,7 @@
             ALL.push({ server: s, target: t, status: null });
           });
         }).catch(function () {});
-      })).then(function () { renderBoard(); refreshAllStatus(); });
+      })).then(function () { renderBoard(); refreshAllStatus(); loadMemories(); });
     }).catch(function (e) {
       document.getElementById('board').innerHTML = '<div class="board-empty">加载失败：' + escapeHtml(e && e.message || e) + '</div>';
     });
@@ -315,7 +392,7 @@
   var timer = null;
   document.getElementById('autoRefresh').onchange = function () {
     if (this.checked) {
-      timer = setInterval(refreshAllStatus, 15000);
+      timer = setInterval(function () { refreshAllStatus(); loadMemories(); }, 15000);
       toast('已开启自动刷新（15s）', 'ok');
     } else if (timer) {
       clearInterval(timer); timer = null;

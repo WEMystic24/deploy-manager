@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Java 发布管理平台</title>
-  <link rel="stylesheet" href="css/style.css?v=10">
+  <link rel="stylesheet" href="css/style.css?v=12">
 </head>
 <body>
 
@@ -558,6 +558,14 @@
             </div>
             <div class="hint">本机静态资源目录（或打包产物路径），保存发布时从此处取文件推送到目标服务器，点「浏览…」可在弹窗中选择目录</div>
           </div>
+          <div class="field full">
+            <label>手动上传压缩包（zip）</label>
+            <div class="row">
+              <input type="file" id="t-frontendZip" accept=".zip,application/zip" style="flex:1">
+              <button type="button" id="btnUploadFrontendZip" title="把选中的 zip 直接上传到服务器并自动解压到发布目录">上传并解压</button>
+            </div>
+            <div class="hint">不用本机目录，直接传构建产物：会先备份当前版本、按「更新方式」决定是否清空，再以「本机发布路径末级目录名」为名（如 web.zip）上传并自动解压到「发布目录/该目录名」，最后删掉压缩包。压缩包内是「一个目录 + 文件」或「直接就是文件」都能自动识别。需先点「保存」再上传。</div>
+          </div>
             <div class="field full">
             <label>压缩成 zip 后上传</label>
             <label class="check">
@@ -882,6 +890,6 @@
   </div>
 </div>
 
-<script src="js/app.js?v=16"></script>
+<script src="js/app.js?v=19"></script>
 </body>
 </html>

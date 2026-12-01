@@ -26,6 +26,10 @@ public class AppStatus {
     /** 远程 jar 文件信息（大小 / 修改时间） */
     private String jarInfo;
     private String jarPath;
+    /** jar 包目录 / 发布目录 */
+    private String remoteDir;
+    /** 启动命令（自定义命令或默认 nohup 命令，占位符已替换），用于状态卡片展示 */
+    private String startCommand;
     /** info 日志文件（默认启动命令的输出） */
     private String logFile;
     /** error 日志文件（通常由应用日志框架写入） */
@@ -134,6 +138,22 @@ public class AppStatus {
 
     public void setJarPath(String jarPath) {
         this.jarPath = jarPath;
+    }
+
+    public String getRemoteDir() {
+        return remoteDir;
+    }
+
+    public void setRemoteDir(String remoteDir) {
+        this.remoteDir = remoteDir;
+    }
+
+    public String getStartCommand() {
+        return startCommand;
+    }
+
+    public void setStartCommand(String startCommand) {
+        this.startCommand = startCommand;
     }
 
     public String getLogFile() {

@@ -244,6 +244,36 @@ public class DeployTarget {
         return cmd;
     }
 
+    /**
+     * 展示用的启动命令（单行）：填了自定义启动命令就返回替换过占位符的原文；
+     * 否则返回默认的 {@code nohup <java> <jvmOpts> -jar <jarPath> <appArgs> >> <info 日志> 2>&1 &}。
+     * 仅用于状态面板展示，实际执行脚本见 DeployService.startScript（还包含 cd / jar 校验等）。
+     */
+    public String displayStartCommand() {
+        String custom = resolvedStartCommand();
+        if (custom != null) {
+            return custom.trim();
+        }
+        List<String> parts = new ArrayList<String>();
+        parts.add("nohup");
+        parts.add(effectiveJavaCmd());
+        String jvm = trimToEmpty(jvmOpts).trim();
+        if (!jvm.isEmpty()) {
+            parts.add(jvm);
+        }
+        parts.add("-jar");
+        parts.add(jarPath());
+        String args = trimToEmpty(appArgs).trim();
+        if (!args.isEmpty()) {
+            parts.add(args);
+        }
+        parts.add(">>");
+        parts.add(effectiveInfoLogFile());
+        parts.add("2>&1");
+        parts.add("&");
+        return String.join(" ", parts);
+    }
+
     /** info 日志文件：填写则用填写的绝对路径，留空则 {remoteDir}/logs/{jarName}.log */
     public String effectiveInfoLogFile() {
         if (isNotBlank(infoLogFile)) {

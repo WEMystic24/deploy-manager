@@ -56,6 +56,13 @@ public class DeployController {
         return R.ok(deployService.deployByUploadAsync(targetId, file, restart).taskId);
     }
 
+    /** 前端类型：手动上传 zip 压缩包，服务端自动解压到发布目录（备份 / 更新方式与「一键发布」一致） */
+    @PostMapping("/deploy/{targetId}/upload-zip")
+    public R<String> deployUploadZip(@PathVariable("targetId") String targetId,
+                                     @RequestParam("file") MultipartFile file) {
+        return R.ok(deployService.deployFrontendZipAsync(targetId, file).taskId);
+    }
+
     /**
      * 一次上传多个 jar 包并统一发布（自定义部署）：所有 jar 一次性传输到发布目录后只重启一次，返回 taskId。
      * 默认部署仅支持单个 jar，多文件时会提示切换为自定义部署。

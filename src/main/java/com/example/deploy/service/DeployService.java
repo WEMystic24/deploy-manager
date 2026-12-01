@@ -283,7 +283,7 @@ public class DeployService {
         }
         ServerConfig config = resolveConfig(targetId);
         DeployTask task = createTask(config, target, "DEPLOY");
-        declareFrontendSteps(task, target);
+        declareFrontendSteps(task, target, src.isFile() && src.getName().toLowerCase().endsWith(".zip"));
         final ServerConfig cfg = config;
         executor.submit(() -> doFrontendDeploy(task, cfg, target, src));
         return task;
@@ -296,6 +296,32 @@ public class DeployService {
             return deployFrontendFileAsync(targetId, localPath);
         }
         return deployByLocalPathAsync(targetId, localPath, restart);
+    }
+
+    /**
+     * 前端类型：手动上传一个 zip 压缩包并自动解压到发布目录。
+     * <p>走完整的前端发布流程（连接 → 准备目录 → 备份 →（清空）→ 上传 zip → 解压），
+     * 只是文件来源是浏览器上传的压缩包，而不是「本机发布路径」。压缩包在服务器上命名为
+     * {@code <本机发布路径末级目录名>.zip}，解压后自动删除，不依赖「发布后执行命令」。
+     */
+    public DeployTask deployFrontendZipAsync(String targetId, MultipartFile file) {
+        if (file == null || file.isEmpty()) {
+            throw new IllegalArgumentException("请选择要上传的 zip 压缩包");
+        }
+        String original = file.getOriginalFilename() == null ? "" : file.getOriginalFilename();
+        if (!original.toLowerCase().endsWith(".zip")) {
+            throw new IllegalArgumentException("只支持 .zip 压缩包：" + original);
+        }
+        DeployTarget target = resolveTarget(targetId);
+        if (!"frontend".equals(target.getType())) {
+            throw new IllegalArgumentException("该发布配置不是前端类型，请使用后端的 jar 上传");
+        }
+        ServerConfig config = resolveConfig(targetId);
+        File local = saveUploadFile(config, target, file, original);
+        DeployTask task = createTask(config, target, "DEPLOY");
+        declareFrontendSteps(task, target, true);
+        executor.submit(() -> doFrontendDeploy(task, config, target, local));
+        return task;
     }
 
     /** 前端类型：用本服务磁盘上已有的文件（如分片上传合并产物 / 本机打包产物）发布静态资源，异步返回任务 */
@@ -313,7 +339,7 @@ public class DeployService {
         }
         ServerConfig config = resolveConfig(targetId);
         DeployTask task = createTask(config, target, "DEPLOY");
-        declareFrontendSteps(task, target);
+        declareFrontendSteps(task, target, src.isFile() && src.getName().toLowerCase().endsWith(".zip"));
         final ServerConfig cfg = config;
         final DeployTarget t = target;
         executor.submit(() -> doFrontendDeploy(task, cfg, t, src));
@@ -332,9 +358,16 @@ public class DeployService {
         }
     }
 
-    /** 前端发布步骤声明：始终备份旧版本；勾选「清空后更新」时在备份后插入「清空目标目录」步骤 */
-    private void declareFrontendSteps(DeployTask task, DeployTarget target) {
-        String uploadStep = target.isZip() ? "压缩并上传静态资源" : "上传静态资源";
+    /**
+     * 前端发布步骤声明：始终备份旧版本；勾选「清空后更新」时在备份后插入「清空目标目录」步骤。
+     *
+     * @param srcIsZip 本次要上传的是不是现成的 zip（手动上传压缩包 / 选了 zip 文件），
+     *                 用于把「上传」与「解压」两个步骤名说得更准确
+     */
+    private void declareFrontendSteps(DeployTask task, DeployTarget target, boolean srcIsZip) {
+        String uploadStep = srcIsZip ? "上传压缩包"
+                : (target.isZip() ? "压缩并上传静态资源" : "上传静态资源");
+        boolean willUnzip = srcIsZip || target.isZip();
         List<String> steps = new ArrayList<>();
         steps.add("连接服务器");
         steps.add("准备远程目录");
@@ -343,7 +376,7 @@ public class DeployService {
             steps.add("清空目标目录");
         }
         steps.add(uploadStep);
-        steps.add("执行发布后命令");
+        steps.add(willUnzip ? "解压 / 执行发布后命令" : "执行发布后命令");
         task.declareSteps(steps.toArray(new String[0]));
     }
 
@@ -644,10 +677,18 @@ public class DeployService {
             t = System.currentTimeMillis();
             stepStart(task, uploadIdx);
             String remoteBase = trimSlash(target.getRemoteDir());
-            if (target.isZip()) {
+            // 本次是否在服务器上留下了 zip（留了就要在最后解压，无论来源是上传的压缩包还是现场打包的）
+            String uploadedZipName = null;
+            // 解压后最终要落到的子目录名（发布目录/<这个>），与备份 / 清空步骤使用同一个目录
+            String zipFolderName = null;
+            // 上传的本身就是 zip 时，即使没勾「压缩成 zip」也按 zip 方式处理，否则会原样落一个压缩包到发布目录
+            boolean uploadAsZip = target.isZip()
+                    || (src.isFile() && src.getName().toLowerCase().endsWith(".zip"));
+            if (uploadAsZip) {
                 // zip 文件名取「本机发布路径」推导出的文件夹名（如 web.zip），不再写死 dist.zip
                 String folder = target.deployFolderName();
-                String remoteZip = remoteBase + "/" + (folder != null ? folder : "app") + ".zip";
+                zipFolderName = folder != null && !folder.trim().isEmpty() ? folder.trim() : "app";
+                String remoteZip = remoteBase + "/" + zipFolderName + ".zip";
                 SftpProgressMonitor mon;
                 long total;
                 if (src.isFile() && src.getName().toLowerCase().endsWith(".zip")) {
@@ -666,6 +707,7 @@ public class DeployService {
                     session.uploadViaStaging(zipFile, remoteZip, mon);
                 }
                 // SFTP 直接写入目标目录可能无权限（/opt 等需 root），走中转目录 + su 提权复制
+                uploadedZipName = lastSegment(remoteZip);
                 stepDone(task, uploadIdx, true,
                         "已上传 " + readableSize(total) + " → " + remoteZip, t);
             } else {
@@ -687,11 +729,24 @@ public class DeployService {
                 }
             }
 
-            // 4. 发布后执行命令
+            // 4. 发布后执行命令；没填命令但有 zip 留在服务器上时，自动解压（上传压缩包场景不依赖用户配置）
             t = System.currentTimeMillis();
             stepStart(task, postIdx);
             String post = target.getFrontendPostCmd();
-            if (ShellUtil.isBlank(post)) {
+            boolean autoUnzipOk = true;
+            if (ShellUtil.isBlank(post) && uploadedZipName != null) {
+                // 判断压缩包内部结构：只有一层同名目录时直接解到发布目录，根上就是文件时解到「发布目录/文件夹名」
+                boolean srcIsZip = src.isFile() && src.getName().toLowerCase().endsWith(".zip");
+                String topDir = srcIsZip ? zipTopLevelDir(src) : zipFolderName;
+                CommandResult r = exec(session, config,
+                        unzipScript(remoteBase, uploadedZipName, zipFolderName, topDir));
+                autoUnzipOk = r.isSuccess();
+                String out = ShellUtil.abbreviate(r.getOutput(), 1000);
+                stepDone(task, postIdx, autoUnzipOk,
+                        autoUnzipOk ? ("未配置发布后命令，已自动解压到 " + remoteBase + "/" + zipFolderName + "\n" + out)
+                                : ("自动解压失败（" + uploadedZipName + "）\n" + out), t);
+                log.info("[前端发布] 自动解压 {} 到 {}/{} 结果: {}", uploadedZipName, remoteBase, zipFolderName, out);
+            } else if (ShellUtil.isBlank(post)) {
                 stepDone(task, postIdx, true, "未配置发布后命令，跳过", t);
             } else {
                 CommandResult r = exec(session, config, post);
@@ -702,7 +757,8 @@ public class DeployService {
                                 + ShellUtil.abbreviate(r.getOutput(), 1000);
                 stepDone(task, postIdx, true, detail, t);
             }
-            finishTask(task, config, target, "DEPLOY", task.startTime, "发布完成", true);
+            finishTask(task, config, target, "DEPLOY", task.startTime,
+                    autoUnzipOk ? "发布完成" : "发布完成，但自动解压失败（请检查服务器是否安装 unzip 或 jar 命令）", autoUnzipOk);
         } catch (Exception e) {
             failTask(task, config, target, e);
         } finally {
@@ -1254,6 +1310,8 @@ public class DeployService {
         status.setTargetId(target.getId());
         status.setTargetName(target.getName());
         status.setJarPath(target.jarPath());
+        status.setRemoteDir(target.getRemoteDir());
+        status.setStartCommand(target.displayStartCommand());
         status.setLogFile(target.effectiveInfoLogFile());
         status.setErrorLogFile(target.effectiveErrorLogFile());
         SshSession session = null;
@@ -1287,6 +1345,82 @@ public class DeployService {
         } finally {
             closeQuietly(session);
         }
+    }
+
+    /**
+     * 服务器内存使用情况（单位 MB），供看板显示「已用 / 剩余」。
+     * <p>读 {@code /proc/meminfo}：total = MemTotal，可用 = MemAvailable（老内核没有该字段时退回
+     * MemFree + Buffers + Cached），used = total - 可用。用普通登录账号执行，不需要 su 提权。
+     */
+    public Map<String, Object> serverMemory(String serverId) {
+        ServerConfig config = store.getForConnect(serverId);
+        if (config == null) {
+            throw new IllegalArgumentException("服务器不存在");
+        }
+        Map<String, Object> data = new LinkedHashMap<String, Object>();
+        data.put("serverId", serverId);
+        SshSession session = null;
+        try {
+            session = sshService.open(config);
+            CommandResult r = session.exec(
+                    "cat /proc/meminfo 2>/dev/null | grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached):'");
+            data.putAll(parseMeminfo(r.getOutput()));
+            return data;
+        } catch (Exception e) {
+            data.put("ok", false);
+            data.put("message", e.getMessage());
+            return data;
+        } finally {
+            closeQuietly(session);
+        }
+    }
+
+    /** 解析 `/proc/meminfo`（只看 MemTotal / MemFree / MemAvailable / Buffers / Cached），返回 MB 与使用率 */
+    static Map<String, Object> parseMeminfo(String meminfo) {
+        Map<String, Object> data = new LinkedHashMap<String, Object>();
+        long totalKb = 0L;
+        long availKb = -1L;
+        long freeKb = 0L;
+        long buffersKb = 0L;
+        long cachedKb = 0L;
+        for (String line : (meminfo == null ? "" : meminfo).split("\n")) {
+            int colon = line.indexOf(':');
+            if (colon <= 0) {
+                continue;
+            }
+            String key = line.substring(0, colon).trim();
+            String[] parts = line.substring(colon + 1).trim().split("\\s+");
+            long kb;
+            try {
+                kb = Long.parseLong(parts[0]);
+            } catch (Exception ignore) {
+                continue;
+            }
+            if ("MemTotal".equals(key)) {
+                totalKb = kb;
+            } else if ("MemAvailable".equals(key)) {
+                availKb = kb;
+            } else if ("MemFree".equals(key)) {
+                freeKb = kb;
+            } else if ("Buffers".equals(key)) {
+                buffersKb = kb;
+            } else if ("Cached".equals(key)) {
+                cachedKb = kb;
+            }
+        }
+        if (totalKb <= 0) {
+            data.put("ok", false);
+            data.put("message", "无法读取 /proc/meminfo（该服务器可能不是 Linux）");
+            return data;
+        }
+        long available = availKb >= 0 ? availKb : (freeKb + buffersKb + cachedKb);
+        long usedKb = Math.max(0L, totalKb - available);
+        data.put("ok", true);
+        data.put("totalMb", totalKb / 1024);
+        data.put("usedMb", usedKb / 1024);
+        data.put("freeMb", available / 1024);
+        data.put("usedPercent", Math.round(usedKb * 1000.0 / totalKb) / 10.0);
+        return data;
     }
 
     /** 关键词检索时最多扫描的日志尾部字节数（避免超大日志全量 grep 卡住） */
@@ -1966,6 +2100,85 @@ public class DeployService {
             // 为安全起见跳过清空，本次按覆盖更新执行
             sb.append("echo '文件夹名为空，目标为发布根目录，为安全起见跳过清空，本次按覆盖更新执行'\n");
         }
+        return sb.toString();
+    }
+
+    /**
+     * 读取本地 zip 的公共顶层目录名：所有条目都在同一个顶层目录下时返回该目录名，
+     * 根上直接有文件（没有公共顶层目录）时返回 null。用于决定远程怎么解压，避免多套一层或漏一层目录。
+     */
+    private static String zipTopLevelDir(File zip) {
+        java.util.LinkedHashSet<String> tops = new java.util.LinkedHashSet<String>();
+        try (java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(new java.io.FileInputStream(zip))) {
+            java.util.zip.ZipEntry e;
+            while ((e = zis.getNextEntry()) != null) {
+                String n = e.getName() == null ? "" : e.getName().replace('\\', '/');
+                // 忽略空条目与 macOS 打包附带的 __MACOSX
+                if (n.isEmpty() || n.startsWith("__MACOSX/")) {
+                    continue;
+                }
+                int slash = n.indexOf('/');
+                if (slash < 0) {
+                    return null; // 根上有文件 → 没有公共顶层目录
+                }
+                tops.add(n.substring(0, slash));
+                if (tops.size() > 1) {
+                    return null;
+                }
+            }
+        } catch (Exception ex) {
+            return null;
+        }
+        return tops.size() == 1 ? tops.iterator().next() : null;
+    }
+
+    /**
+     * 自动解压脚本：把服务器上的 zip 解到 {@code <发布目录>/<folder>}（备份、清空用的也是这个目录）。
+     * <ul>
+     *   <li>压缩包内是「一层目录 + 文件」（常见于右键压缩整个 dist 文件夹）：解到发布目录；
+     *       该目录名与 folder 不同时再改名为 folder，保证最终路径一致；</li>
+     *   <li>压缩包内根上直接是文件（{@code cd dist && zip -r x.zip .}）：用 {@code -d folder} 解到子目录。</li>
+     * </ul>
+     * 优先 unzip，没有则退回 JDK 的 jar xf；都没有时报错并让任务失败（不会把 zip 当成功解压）。
+     */
+    private static String unzipScript(String remoteBase, String zipName, String folder, String topDir) {
+        String base = ShellUtil.quote(remoteBase);
+        String z = ShellUtil.quote(zipName);
+        String f = ShellUtil.quote(folder);
+        boolean wrapped = topDir != null && !topDir.trim().isEmpty();
+        boolean sameName = wrapped && topDir.trim().equals(folder);
+        StringBuilder sb = new StringBuilder();
+        sb.append("cd ").append(base).append(" || exit 1\n");
+        sb.append("B=\"$(pwd)\"\n");
+        sb.append("Z=").append(z).append("\n");
+        if (wrapped) {
+            // 压缩包自带一层目录：解到发布目录即可（解出来就是 <topDir>/...）
+            sb.append("if command -v unzip >/dev/null 2>&1; then\n");
+            sb.append("  unzip -o \"$B/$Z\" -d \"$B\" || exit 1\n");
+            sb.append("elif command -v jar >/dev/null 2>&1; then\n");
+            sb.append("  ( cd \"$B\" && jar xf \"$B/$Z\" ) || exit 1\n");
+            sb.append("else\n");
+            sb.append("  echo '解压失败：服务器上既没有 unzip 也没有 jar 命令，请先安装 unzip'; exit 1\n");
+            sb.append("fi\n");
+            if (!sameName) {
+                // 包内目录名与目标文件夹名不同（如 dist → web）：改名，保证 nginx 指向的目录不变
+                sb.append("if [ -d ").append(ShellUtil.quote(topDir.trim())).append(" ]; then\n");
+                sb.append("  rm -rf ").append(f).append(" && mv ").append(ShellUtil.quote(topDir.trim()))
+                        .append(' ').append(f).append(" || exit 1\n");
+                sb.append("fi\n");
+            }
+        } else {
+            // 根上就是文件：解到 <发布目录>/<folder>
+            sb.append("if command -v unzip >/dev/null 2>&1; then\n");
+            sb.append("  unzip -o \"$B/$Z\" -d ").append(f).append(" || exit 1\n");
+            sb.append("elif command -v jar >/dev/null 2>&1; then\n");
+            sb.append("  mkdir -p ").append(f).append(" && ( cd ").append(f)
+                    .append(" && jar xf \"$B/$Z\" ) || exit 1\n");
+            sb.append("else\n");
+            sb.append("  echo '解压失败：服务器上既没有 unzip 也没有 jar 命令，请先安装 unzip'; exit 1\n");
+            sb.append("fi\n");
+        }
+        sb.append("rm -f \"$B/$Z\" && echo '已解压到 ").append(remoteBase).append('/').append(folder).append("'\n");
         return sb.toString();
     }
 

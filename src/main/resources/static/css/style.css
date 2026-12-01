@@ -85,28 +85,32 @@ header.topbar .sub {
 
 /* ---------- 服务器文件夹（分组） ---------- */
 .folder {
-  border-bottom: 1px solid #f0f2f5;
+  border-bottom: 1px solid #dbe2ea;
 }
 
+/* 文件夹标题条：比服务器行更重、底色更明显的灰，避免和下面的服务器看混 */
 .folder-head {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 12px;
+  padding: 9px 12px;
   cursor: pointer;
   user-select: none;
-  background: #f6f8fa;
-  font-weight: 600;
-  font-size: 13px;
+  background: #e6ebf2;
+  color: #0f172a;
+  font-weight: 700;
+  font-size: 14.5px;
+  letter-spacing: .2px;
 }
 
 .folder-head:hover {
-  background: #eef2f7;
+  background: #dbe3ed;
 }
 
 .folder-toggle {
   width: 14px;
-  color: var(--text-sub);
+  color: #64748b;
+  font-size: 12px;
   text-align: center;
 }
 
@@ -118,9 +122,10 @@ header.topbar .sub {
 }
 
 .folder-count {
-  color: var(--text-sub);
+  color: #334155;
   font-size: 11px;
-  background: #e2e8f0;
+  font-weight: 700;
+  background: #cfd9e5;
   border-radius: 10px;
   padding: 1px 7px;
 }
@@ -511,6 +516,21 @@ button:disabled {
   font-weight: 600;
   word-break: break-all;
   font-size: 13px;
+}
+
+/* 启动命令卡片占满一整行，等宽字体、可换行 */
+.cards .stat.wide {
+  grid-column: 1 / -1;
+}
+
+.stat .cmd-text {
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-size: 12px;
+  font-weight: 400;
+  color: #334155;
+  white-space: pre-wrap;
+  word-break: break-all;
+  line-height: 1.5;
 }
 
 /* 状态卡片里 PID 后面的「共 N 个进程」小字（多 jar 自定义部署时出现） */

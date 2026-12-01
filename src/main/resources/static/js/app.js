@@ -1387,6 +1387,32 @@
       zc.checked = !!(target && target.zip);
       zc.onchange = function () { syncFrontendPostCmd(); };
     }
+    // 前端「手动上传压缩包」：清掉上次选择，并绑定「上传并解压」按钮
+    var fz = $('t-frontendZip');
+    if (fz) {
+      fz.value = '';
+    }
+    var fzBtn = $('btnUploadFrontendZip');
+    if (fzBtn) {
+      fzBtn.onclick = function () {
+        if (!current) {
+          toast('请先选择服务器', 'err');
+          return;
+        }
+        if (!currentTarget || !currentTarget.id) {
+          toast('请先点「保存」，再上传压缩包', 'err');
+          return;
+        }
+        var f = fz && fz.files && fz.files[0];
+        if (!f) {
+          toast('请先选择 zip 压缩包', 'err');
+          return;
+        }
+        busy(fzBtn, true);
+        uploadFrontendZip(currentTarget.id, f);
+        window.setTimeout(function () { busy(fzBtn, false); }, 1200);
+      };
+    }
     // 本机发布路径变化时，若使用默认解压命令则同步更新其中的 zip 文件名（取路径末级目录名）
     var fp = $('t-frontendPath');
     if (fp) {
@@ -1663,21 +1689,21 @@
   function renderStatus(st) {
     var tag = !st.connected ? '<span class="tag err">连接失败</span>'
       : (st.running ? '<span class="tag run">运行中</span>' : '<span class="tag stop">未运行</span>');
+    // 每项：[标题, 值(已转义 HTML), 附加 class]
     var cards = [
-      ['运行状态', tag],
-      ['进程 PID', pidCell(st)],
-      ['启动时间', escapeHtml(fmtDateTime(st.startTime))],
-      ['运行时长', escapeHtml(st.uptime || '-')],
-      ['占用内存', escapeHtml(st.memory || '-')],
-      ['远程 jar', escapeHtml(st.jarInfo || '未找到')],
-      ['info 日志', escapeHtml(st.logFile || '-')],
-      ['error 日志', escapeHtml(st.errorLogFile || '-')]
+      ['运行状态', tag, ''],
+      ['进程 PID', pidCell(st), ''],
+      ['启动时间', escapeHtml(fmtDateTime(st.startTime)), ''],
+      ['运行时长', escapeHtml(st.uptime || '-'), ''],
+      ['占用内存', escapeHtml(st.memory || '-'), ''],
+      ['jar 包目录', escapeHtml(st.remoteDir || (currentTarget && currentTarget.remoteDir) || '-'), ''],
+      ['启动命令', '<code class="cmd-text">' + escapeHtml(st.startCommand || '-') + '</code>', 'wide']
     ];
     if (!st.connected && st.message) {
-      cards.push(['失败原因', escapeHtml(st.message)]);
+      cards.push(['失败原因', escapeHtml(st.message), 'wide']);
     }
     $('statusCards').innerHTML = cards.map(function (c) {
-      return '<div class="stat"><div class="k">' + c[0] + '</div><div class="v">' + c[1] + '</div></div>';
+      return '<div class="stat' + (c[2] ? ' ' + c[2] : '') + '"><div class="k">' + c[0] + '</div><div class="v">' + c[1] + '</div></div>';
     }).join('');
 
     // 发布配置卡片上的状态点：按运行状态着色
@@ -2167,6 +2193,35 @@
     }).catch(function (e) {
       $('uploadBox').style.display = 'none';
       toast(e && e.message || '上传失败', 'err');
+    });
+  }
+
+  /**
+   * 前端：手动上传 zip 压缩包并自动解压。
+   * 服务端走完整的前端发布流程（备份 →（清空）→ 上传 zip → 解压 → 删除 zip），
+   * 这里只负责上传文件、显示上传进度，然后订阅任务进度。
+   */
+  function uploadFrontendZip(targetId, file) {
+    if (!file) {
+      toast('请先选择 zip 压缩包', 'err');
+      return;
+    }
+    if (!/\.zip$/i.test(file.name)) {
+      toast('只支持 .zip 压缩包：' + file.name, 'err');
+      return;
+    }
+    var fd = new FormData();
+    fd.append('file', file, file.name);
+    showUploadBox();
+    updateUploadBar(0, '准备上传 ' + file.name + '…', '');
+    xhrUpload('/api/deploy/' + targetId + '/upload-zip', fd, function (pct, loaded, total, speed) {
+      updateUploadBar(pct, '上传中 ' + pct + '%（' + file.name + '）', formatSize(speed) + '/s');
+    }).then(function (taskId) {
+      updateUploadBar(100, '压缩包已上传，正在解压…', '');
+      return subscribeTask(taskId);
+    }).catch(function (e) {
+      $('uploadBox').style.display = 'none';
+      toast((e && e.message) || '上传失败', 'err');
     });
   }
 

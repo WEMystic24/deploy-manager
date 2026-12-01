@@ -69,6 +69,12 @@ public class ServerController {
         return R.ok(config);
     }
 
+    /** 服务器内存使用情况（MB）：看板展示「已用 / 剩余」用 */
+    @GetMapping("/{id}/memory")
+    public R<Map<String, Object>> memory(@PathVariable("id") String id) {
+        return R.ok(deployService.serverMemory(id));
+    }
+
     /** 新增或修改（带 id 为修改；修改时密码留空表示不变）。新增时自动创建默认发布配置 */
     @PostMapping
     public R<ServerConfig> save(@RequestBody ServerConfig config) {
