@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Java 发布管理平台</title>
-  <link rel="stylesheet" href="css/style.css?v=12">
+  <link rel="stylesheet" href="css/style.css?v=13">
 </head>
 <body>
 
@@ -647,6 +647,29 @@
   </div>
 </div>
 
+<!-- 导入 / 导出：勾选文件夹或单台服务器 -->
+<div class="modal-mask" id="pickModalMask">
+  <div class="modal" style="width:560px">
+    <div class="modal-head">
+      <span id="pickTitle">选择配置</span>
+      <button id="btnClosePick">关闭</button>
+    </div>
+    <div class="modal-body" style="grid-template-columns:1fr">
+      <div class="pick-toolbar">
+        <button type="button" id="btnPickAll">全选</button>
+        <button type="button" id="btnPickNone">清空</button>
+        <span class="pick-tip" id="pickCount">已选 0 台</span>
+      </div>
+      <div class="pick-list" id="pickList"></div>
+      <div class="hint" id="pickHint">勾选文件夹标题可整组选中；展开后还能单独勾选某一台服务器。</div>
+    </div>
+    <div class="modal-foot">
+      <button id="btnCancelPick">取消</button>
+      <button class="primary" id="btnConfirmPick">确定</button>
+    </div>
+  </div>
+</div>
+
 <!-- 安装 JDK 弹窗 -->
 <div class="modal-mask" id="jdkModalMask">
   <div class="modal modal-jdk">
@@ -890,6 +913,6 @@
   </div>
 </div>
 
-<script src="js/app.js?v=19"></script>
+<script src="js/app.js?v=20"></script>
 </body>
 </html>

@@ -11,6 +11,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import com.example.deploy.model.DeployTarget;
@@ -227,30 +228,93 @@ public class ServerController {
     }
 
     /**
-     * 导出全部配置为 JSON（由前端触发浏览器下载）：
+     * 导出配置为 JSON（由前端触发浏览器下载）：
      * 服务器连接配置（密码以 ENC: 密文随出，可直接再次导入还原）+ 每台服务器的全部发布配置 + 文件夹列表。
      * 旧版本只导出服务器连接信息，导致跨机器导入后发布配置（jar 目录 / jar 名称等）丢失，此版本一并打包。
+     *
+     * @param serverIds 可选，逗号分隔的服务器 id：只导出这些服务器（前端勾选后传入）
+     * @param groups    可选，文件夹名（可重复或逗号分隔）：只导出这些文件夹下的服务器
      */
     @GetMapping("/export")
-    public R<Map<String, Object>> exportAll() {
+    public R<Map<String, Object>> exportAll(
+            @RequestParam(value = "serverIds", required = false) String serverIds,
+            @RequestParam(value = "groups", required = false) List<String> groups) {
         long begin = System.currentTimeMillis();
         try {
+            java.util.Set<String> idFilter = splitToSet(serverIds);
+            java.util.Set<String> groupFilter = new java.util.LinkedHashSet<String>();
+            if (groups != null) {
+                for (String g : groups) {
+                    groupFilter.addAll(splitToSet(g));
+                }
+            }
+            boolean filtered = !idFilter.isEmpty() || !groupFilter.isEmpty();
+
+            List<ServerConfig> servers = new ArrayList<ServerConfig>();
+            for (ServerConfig c : store.listRaw()) {
+                boolean hit = !filtered
+                        || idFilter.contains(c.getId())
+                        || (c.getGroup() != null && groupFilter.contains(c.getGroup().trim()));
+                if (hit) {
+                    servers.add(c);
+                }
+            }
+            java.util.Set<String> keepIds = new java.util.LinkedHashSet<String>();
+            for (ServerConfig c : servers) {
+                keepIds.add(c.getId());
+            }
+            List<DeployTarget> targets = new ArrayList<DeployTarget>();
+            for (DeployTarget t : targetStore.listRaw()) {
+                if (keepIds.contains(t.getServerId())) {
+                    targets.add(t);
+                }
+            }
+            // 文件夹只保留与所选服务器相关的（未过滤时保持全量顺序）
+            List<String> groupsOut = new ArrayList<String>();
+            for (String g : groupStore.list()) {
+                if (!filtered || usedBy(servers, g)) {
+                    groupsOut.add(g);
+                }
+            }
             Map<String, Object> data = new LinkedHashMap<String, Object>();
-            List<ServerConfig> servers = store.listRaw();
-            List<DeployTarget> targets = targetStore.listRaw();
-            List<String> groups = groupStore.list();
             data.put("version", 2);
             data.put("exportTime", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date()));
             data.put("servers", servers);
             data.put("targets", targets);
-            data.put("groups", groups);
+            data.put("groups", groupsOut);
             operationLogService.record(null, "EXPORT", true, System.currentTimeMillis() - begin,
-                    "导出 " + servers.size() + " 台服务器 / " + targets.size() + " 个发布配置 / " + groups.size() + " 个文件夹");
+                    (filtered ? "导出所选 " : "导出 ") + servers.size() + " 台服务器 / "
+                            + targets.size() + " 个发布配置 / " + groupsOut.size() + " 个文件夹");
             return R.ok(data);
         } catch (Exception e) {
             operationLogService.record(null, "EXPORT", false, System.currentTimeMillis() - begin, e.getMessage());
             throw e;
         }
+    }
+
+    /** 逗号分隔字符串转有序集合（去空白、去重） */
+    private static java.util.Set<String> splitToSet(String csv) {
+        java.util.Set<String> set = new java.util.LinkedHashSet<String>();
+        if (csv == null) {
+            return set;
+        }
+        for (String part : csv.split(",")) {
+            String v = part == null ? "" : part.trim();
+            if (!v.isEmpty()) {
+                set.add(v);
+            }
+        }
+        return set;
+    }
+
+    /** 是否有服务器归属该文件夹 */
+    private static boolean usedBy(List<ServerConfig> servers, String group) {
+        for (ServerConfig c : servers) {
+            if (c.getGroup() != null && c.getGroup().trim().equals(group)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

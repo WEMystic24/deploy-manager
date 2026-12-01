@@ -3355,14 +3355,138 @@
 
   // ------------------------------------------------------------ 配置导入 / 导出（JSON）
 
-  /** 导出全部配置为 JSON 文件下载：服务器 + 各服务器的发布配置 + 文件夹（密码以 ENC: 密文形式随出，可直接再次导入还原） */
+  /** 选择弹窗上下文：勾选文件夹（整组）或单台服务器 */
+  var pickCtx = { sections: [], selected: {}, onConfirm: null };
+
+  /** 服务器在文件/接口中的稳定标识：优先 id，其次 名称@host:port（兼容旧版导出文件没有 id 的情况） */
+  function pickKeyOf(s) {
+    if (!s) { return ''; }
+    if (s.id) { return String(s.id); }
+    return [s.name || '', s.host || '', s.port || 22].join('|');
+  }
+
+  function openPickModal(opts) {
+    pickCtx.sections = (opts.sections || []).filter(function (sec) { return sec.servers && sec.servers.length; });
+    pickCtx.selected = opts.selected || {};
+    pickCtx.onConfirm = opts.onConfirm;
+    $('pickTitle').textContent = opts.title || '选择配置';
+    $('btnConfirmPick').textContent = opts.confirmText || '确定';
+    $('pickHint').textContent = opts.hint || '勾选文件夹标题可整组选中；展开后还能单独勾选某一台服务器。';
+    renderPickList();
+    $('pickModalMask').classList.add('show');
+  }
+
+  function closePickModal() {
+    $('pickModalMask').classList.remove('show');
+  }
+
+  function renderPickList() {
+    var box = $('pickList');
+    box.innerHTML = '';
+    if (!pickCtx.sections.length) {
+      box.innerHTML = '<div class="pick-tip" style="padding:14px">没有可选择的服务器</div>';
+      syncPickUI();
+      return;
+    }
+    pickCtx.sections.forEach(function (sec) {
+      var secEl = document.createElement('div');
+      secEl.className = 'pick-section';
+      var head = document.createElement('label');
+      head.className = 'pick-sec-head';
+      head.innerHTML = '<input type="checkbox"> <span>' + escapeHtml(sec.name) + '</span>'
+        + '<span class="pick-sec-count">' + sec.servers.length + '</span>';
+      var list = document.createElement('div');
+      list.className = 'pick-servers';
+      sec.servers.forEach(function (s) {
+        var k = pickKeyOf(s);
+        var item = document.createElement('label');
+        item.className = 'pick-item';
+        item.innerHTML = '<input type="checkbox" data-key="' + escapeHtml(k) + '">'
+          + '<span class="pick-item-name">' + escapeHtml(s.name || k) + '</span>'
+          + '<span class="pick-item-meta">' + escapeHtml((s.username || '') + '@' + (s.host || '') + ':' + (s.port || 22)) + '</span>';
+        list.appendChild(item);
+      });
+      secEl.appendChild(head);
+      secEl.appendChild(list);
+      box.appendChild(secEl);
+
+      // 文件夹勾选：整组选中 / 取消
+      head.querySelector('input').addEventListener('change', function () {
+        var on = this.checked;
+        sec.servers.forEach(function (s) { pickCtx.selected[pickKeyOf(s)] = on; });
+        syncPickUI();
+      });
+      // 单台服务器勾选
+      Array.prototype.forEach.call(list.querySelectorAll('input[data-key]'), function (inp) {
+        inp.addEventListener('change', function () {
+          pickCtx.selected[this.getAttribute('data-key')] = this.checked;
+          syncPickUI();
+        });
+      });
+    });
+    syncPickUI();
+  }
+
+  /** 按选中状态刷新所有勾选框（文件夹用 indeterminate 表示部分选中）与计数 */
+  function syncPickUI() {
+    var total = 0, sel = 0;
+    Array.prototype.forEach.call($('pickList').querySelectorAll('.pick-section'), function (secEl) {
+      var items = Array.prototype.slice.call(secEl.querySelectorAll('input[data-key]'));
+      var on = 0;
+      items.forEach(function (inp) {
+        var checked = !!pickCtx.selected[inp.getAttribute('data-key')];
+        inp.checked = checked;
+        total++;
+        if (checked) { on++; sel++; }
+      });
+      var head = secEl.querySelector('.pick-sec-head input');
+      head.checked = items.length > 0 && on === items.length;
+      head.indeterminate = on > 0 && on < items.length;
+    });
+    $('pickCount').textContent = '已选 ' + sel + ' / ' + total + ' 台';
+  }
+
+  /** 当前勾选的 key 列表 */
+  function pickedKeys() {
+    return Object.keys(pickCtx.selected).filter(function (k) { return pickCtx.selected[k]; });
+  }
+
+  /** 导出配置：先勾选要导出的服务器 / 文件夹，再按选择导出（全选时与旧行为一致） */
   function exportConfig() {
-    getJson('/api/servers/export').then(function (data) {
+    if (!servers.length) {
+      toast('当前没有可导出的服务器配置', 'err');
+      return;
+    }
+    var sections = folderSections().map(function (sec) {
+      return { name: sec.name, servers: sec.list };
+    });
+    var all = {};
+    servers.forEach(function (s) { all[s.id] = true; });
+    openPickModal({
+      title: '导出配置：选择服务器 / 文件夹',
+      confirmText: '导出所选',
+      hint: '只导出勾选的服务器及其发布配置；文件夹勾选可整组选中。密码仍以密文导出，可直接再次导入。',
+      sections: sections,
+      selected: all,
+      onConfirm: function (ids) {
+        if (!ids.length) {
+          toast('请至少选择一台服务器', 'err');
+          return;
+        }
+        var partial = ids.length < servers.length;
+        downloadExport(partial ? '?serverIds=' + encodeURIComponent(ids.join(',')) : '');
+      }
+    });
+  }
+
+  /** 真正发起导出并下载（query 为空表示全量） */
+  function downloadExport(query) {
+    getJson('/api/servers/export' + (query || '')).then(function (data) {
       // 兼容后端旧版返回的纯数组（仅服务器）
       var payload = Array.isArray(data) ? { version: 1, servers: data } : data;
-      var servers = payload.servers || [];
-      if (!servers.length) {
-        toast('当前没有可导出的服务器配置', 'err');
+      var serversOut = payload.servers || [];
+      if (!serversOut.length) {
+        toast('所选范围内没有可导出的服务器', 'err');
         return;
       }
       var blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -3374,14 +3498,14 @@
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-      toast('已导出 ' + servers.length + ' 台服务器 / ' + ((payload.targets || []).length) +
+      toast('已导出 ' + serversOut.length + ' 台服务器 / ' + ((payload.targets || []).length) +
         ' 个发布配置 / ' + ((payload.groups || []).length) + ' 个文件夹', 'ok');
     }).catch(function (e) {
       toast(e.message, 'err');
     });
   }
 
-  /** 导入 JSON 文件中的配置：支持 v2 完整导出文件（含发布配置与文件夹）与旧版纯服务器数组 */
+  /** 导入配置：解析文件后先让用户勾选要导入的服务器 / 文件夹，只提交勾选部分 */
   function importConfig(file) {
     if (!file) {
       return;
@@ -3398,19 +3522,75 @@
         toast('解析失败: ' + e.message, 'err');
         return;
       }
-      postJson('/api/servers/import', payload).then(function (res) {
-        var msg = '导入完成：新增 ' + res.added + ' 台，更新 ' + res.updated + ' 台，发布配置 ' + (res.targets || 0) + ' 个';
-        if (res.errors && res.errors.length) {
-          msg += '；' + res.errors.length + ' 条失败（详见控制台）';
-          console.warn('导入失败项：', res.errors);
+      var fileServers = Array.isArray(payload) ? payload : (payload.servers || []);
+      if (!fileServers.length) {
+        toast('文件里没有服务器配置', 'err');
+        return;
+      }
+      // 按文件里的 group 分组（顺序：文件 groups 顺序 → 其余出现顺序）
+      var order = [];
+      if (!Array.isArray(payload) && Array.isArray(payload.groups)) {
+        payload.groups.forEach(function (g) { if (g && order.indexOf(g) < 0) { order.push(g); } });
+      }
+      var byGroup = {};
+      fileServers.forEach(function (s) {
+        var g = s && s.group && String(s.group).trim() ? String(s.group).trim() : '未分组';
+        (byGroup[g] = byGroup[g] || []).push(s);
+        if (order.indexOf(g) < 0) { order.push(g); }
+      });
+      if (order.indexOf('未分组') >= 0) {
+        order.splice(order.indexOf('未分组'), 1);
+        order.push('未分组');
+      }
+      var sections = order.map(function (g) { return { name: g, servers: byGroup[g] || [] }; });
+      var all = {};
+      fileServers.forEach(function (s) { all[pickKeyOf(s)] = true; });
+      openPickModal({
+        title: '导入配置：选择服务器 / 文件夹',
+        confirmText: '导入所选',
+        hint: '只有勾选的服务器会被新增 / 更新，未勾选的保持不变；文件夹勾选可整组选中。',
+        sections: sections,
+        selected: all,
+        onConfirm: function (keys) {
+          if (!keys.length) {
+            toast('请至少选择一台服务器', 'err');
+            return;
+          }
+          doImport(payload, keys);
         }
-        toast(msg, (res.errors && res.errors.length) ? 'err' : 'ok');
-        return loadServers(false);
-      }).catch(function (e) {
-        toast(e.message, 'err');
       });
     };
     reader.readAsText(file);
+  }
+
+  /** 按勾选的 key 过滤导入文件内容并提交 */
+  function doImport(payload, keys) {
+    var keep = {};
+    keys.forEach(function (k) { keep[k] = true; });
+    var body;
+    if (Array.isArray(payload)) {
+      body = payload.filter(function (s) { return keep[pickKeyOf(s)]; });
+    } else {
+      var srv = (payload.servers || []).filter(function (s) { return keep[pickKeyOf(s)]; });
+      var ids = {};
+      srv.forEach(function (s) { if (s.id) { ids[s.id] = true; } });
+      var tgts = (payload.targets || []).filter(function (t) { return ids[t.serverId]; });
+      var groups = (payload.groups || []).filter(function (g) {
+        return srv.some(function (s) { return s.group && String(s.group).trim() === g; });
+      });
+      body = { version: payload.version || 2, servers: srv, targets: tgts, groups: groups };
+    }
+    postJson('/api/servers/import', body).then(function (res) {
+      var msg = '导入完成：新增 ' + res.added + ' 台，更新 ' + res.updated + ' 台，发布配置 ' + (res.targets || 0) + ' 个';
+      if (res.errors && res.errors.length) {
+        msg += '；' + res.errors.length + ' 条失败（详见控制台）';
+        console.warn('导入失败项：', res.errors);
+      }
+      toast(msg, (res.errors && res.errors.length) ? 'err' : 'ok');
+      return loadServers(false);
+    }).catch(function (e) {
+      toast(e.message, 'err');
+    });
   }
 
   // ------------------------------------------------------------ SFTP 文件浏览
@@ -4601,6 +4781,29 @@
         importConfig(this.files[0]);
         this.value = '';
       }
+    };
+    // 导入 / 导出选择弹窗
+    $('btnClosePick').onclick = closePickModal;
+    $('btnCancelPick').onclick = closePickModal;
+    $('btnPickAll').onclick = function () {
+      pickCtx.sections.forEach(function (sec) {
+        (sec.servers || []).forEach(function (s) { pickCtx.selected[pickKeyOf(s)] = true; });
+      });
+      syncPickUI();
+    };
+    $('btnPickNone').onclick = function () {
+      pickCtx.selected = {};
+      syncPickUI();
+    };
+    $('btnConfirmPick').onclick = function () {
+      var keys = pickedKeys();
+      if (!keys.length) {
+        toast('请至少选择一台服务器', 'err');
+        return;
+      }
+      var cb = pickCtx.onConfirm;
+      closePickModal();
+      if (cb) { cb(keys); }
     };
     $('btnRefreshAll').onclick = function () {
       loadServers(true);
