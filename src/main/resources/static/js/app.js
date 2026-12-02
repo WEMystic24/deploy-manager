@@ -315,7 +315,7 @@
         + '<span class="folder-count">' + list.length + '</span>'
         + (isUngrouped ? '' : '<span class="folder-actions">'
           + '<button class="folder-rename" title="重命名文件夹">✎</button>'
-          + '<button class="folder-del" title="删除文件夹">🗑</button></span>');
+          + '<button class="folder-del" title="删除文件夹及其下所有服务器">🗑</button></span>');
       var childUl = document.createElement('ul');
       childUl.className = 'folder-ul';
       if (collapsed) {
@@ -603,16 +603,42 @@
   }
 
   /** 删除文件夹：其下服务器自动变为「未分组」（服务器本身不删除） */
+  /**
+   * 删除文件夹：连同其下服务器（以及各自的发布配置）一起删除。
+   * 确认框里列出将被删除的服务器，避免误删。
+   */
   function deleteGroup(name) {
-    if (!confirm('删除文件夹「' + name + '」？其下服务器将移动到「未分组」（服务器本身不会被删除）')) {
+    var victims = servers.filter(function (s) {
+      return (s.group && s.group.trim() ? s.group.trim() : '未分组') === name;
+    });
+    var cnt = victims.length;
+    var msg;
+    if (cnt > 0) {
+      var preview = victims.slice(0, 8).map(function (s) {
+        return '· ' + (s.name || s.id) + '（' + (s.host || '') + '）';
+      }).join('\n');
+      msg = '确定删除文件夹「' + name + '」以及它下面的 ' + cnt + ' 台服务器吗？\n\n'
+        + preview + (cnt > 8 ? '\n… 其余 ' + (cnt - 8) + ' 台' : '') + '\n\n'
+        + '这些服务器及其全部发布配置都会被删除，无法恢复。';
+    } else {
+      msg = '确定删除空文件夹「' + name + '」吗？';
+    }
+    if (!confirm(msg)) {
       return;
     }
-    request('/api/server-groups/' + encodeURIComponent(name), { method: 'DELETE' })
+    request('/api/server-groups/' + encodeURIComponent(name) + '?deleteServers=true', { method: 'DELETE' })
       .then(function (list) {
         groups = list || [];
         delete expandedFolders[name];
-        toast('已删除文件夹「' + name + '」', 'ok');
-        renderServerList();
+        var curDeleted = !!(current && victims.some(function (s) { return s.id === current.id; }));
+        if (curDeleted) {
+          victims.forEach(function (s) { delete serverDeployState[s.id]; });
+          current = null;
+          currentTarget = null;
+        }
+        toast('已删除文件夹「' + name + '」' + (cnt > 0 ? '及 ' + cnt + ' 台服务器' : ''), 'ok');
+        // 当前服务器被删掉时自动选中下一台；否则只刷新列表与本服务器数据
+        return loadServers(!curDeleted);
       })
       .catch(function (e) { toast(e.message, 'err'); });
   }
