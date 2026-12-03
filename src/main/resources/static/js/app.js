@@ -19,7 +19,6 @@
   var autoLogTimer = null;
   var sftpCurrentPath = '';
   var targetStates = {};         // targetId -> AppStatus（卡片左侧状态点：运行中 / 已停止 / 异常）
-  var statusPollTimer = null;    // 卡片状态点的定时刷新（本服务器全部配置，一次请求）
   var statusReqSeq = 0;          // 批量状态请求序号，避免切换服务器后旧响应覆盖新状态
   var statusReqBusy = false;     // 批量状态请求是否在途（服务器不可达时一次要等连接超时，避免叠请求）
   var statusReqServerId = '';    // 在途请求属于哪台服务器（换服务器时允许立即发起新请求）
@@ -735,7 +734,6 @@
       targets = [];
       currentTarget = null;
       targetStates = {};
-      stopStatusPoll();
       renderTargets();
     }
   }
@@ -787,9 +785,8 @@
       });
       renderTargets();
       renderPanel();
-      // 全部配置的运行状态（卡片左侧状态点）：一次请求查完整台服务器，随后定时刷新
+      // 全部配置的运行状态（卡片左侧状态点）：进入页面 / 切换服务器时查一次，之后每次操作结束再查
       loadTargetStates();
-      startStatusPoll();
       return targets;
     }).catch(function (e) {
       toast(e.message, 'err');
@@ -896,22 +893,7 @@
     });
   }
 
-  /** 状态点定时刷新：30 秒一次，页面隐藏时跳过，避免后台标签页白跑 */
-  function startStatusPoll() {
-    stopStatusPoll();
-    statusPollTimer = setInterval(function () {
-      if (document.hidden || !current || !targets.length) { return; }
-      loadTargetStates();
-    }, 30000);
-  }
-
-  function stopStatusPoll() {
-    if (statusPollTimer) {
-      clearInterval(statusPollTimer);
-      statusPollTimer = null;
-    }
-  }
-
+  /** 状态点定时刷新已取消：只在进入页面 / 切换服务器、以及每次操作（部署 / 启停 / 重启 / 回滚）结束后查询 */
   /** 渲染发布配置卡片列表：每个发布配置独立操作（上传 / 本机路径 / 启停 / 回滚 / 编辑 / 删除） */
   function renderTargets() {
     var box = $('targetList');
@@ -2250,6 +2232,15 @@
     refreshServerProgress(serverId);
   }
 
+  /** 该服务器正是当前选中项时，重新查询运行状态（状态卡片 + 全部配置的状态点） */
+  function refreshStatusIfCurrent(serverId) {
+    if (!current || current.id !== serverId || !targets.length) {
+      return;
+    }
+    refreshStatus();
+    loadTargetStates();
+  }
+
   /** 计算某服务器当前任务的完成百分比 */
   function serverProgressPct(st) {
     var steps = (st && st.steps) || [];
@@ -3013,6 +3004,8 @@
           st.status = st.finishCount === st.total ? 'success' : 'fail';
         }
         refreshServerProgress(sid);
+        // 该服务器的所有配置都发布完了：重新查一次运行状态（状态卡片 + 全部卡片的状态点）
+        refreshStatusIfCurrent(sid);
       });
     });
 
@@ -4979,13 +4972,6 @@
   document.addEventListener('DOMContentLoaded', function () {
     bindPwdEyes();
     loadServers(false);
-
-    // 从后台切回来时立刻补一次状态点，不用等下一个 30 秒周期
-    document.addEventListener('visibilitychange', function () {
-      if (!document.hidden && current && targets.length) {
-        loadTargetStates();
-      }
-    });
 
     $('btnExport').onclick = exportConfig;
     $('btnImport').onclick = function () {
