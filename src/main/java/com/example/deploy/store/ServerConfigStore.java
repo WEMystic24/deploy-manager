@@ -288,12 +288,19 @@ public class ServerConfigStore {
             if (ShellUtil.isBlank(input.getPassphrase())) {
                 target.setPassphrase(old.getPassphrase());
             }
-            if (Boolean.TRUE.equals(input.getSuEnabled()) && ShellUtil.isBlank(input.getSuPassword())) {
+            if (Boolean.TRUE.equals(input.getClearSuPassword())) {
+                // 显式清除：连同「默认提权」一起关掉，避免留下「开着提权却没有密码」的状态
+                target.setSuPassword(null);
+                target.setSuEnabled(Boolean.FALSE);
+            } else if (ShellUtil.isBlank(input.getSuPassword())) {
+                // su 密码留空表示不修改：无论是否勾选「默认提权」都要保留旧密码，
+                // 否则「只填密码、不勾选（终端里手动切换）」的配置一编辑就被清空了
                 target.setSuPassword(old.getSuPassword());
             }
         }
         target.setUpdateTime(now());
         target.setPasswordConfigured(null);
+        target.setClearSuPassword(null);
         target.setPassword(CryptoUtil.encrypt(target.getPassword(), properties.getSecretKey()));
         target.setPassphrase(CryptoUtil.encrypt(target.getPassphrase(), properties.getSecretKey()));
         target.setSuPassword(CryptoUtil.encrypt(target.getSuPassword(), properties.getSecretKey()));

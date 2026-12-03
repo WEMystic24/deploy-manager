@@ -72,6 +72,12 @@ public class ServerConfig {
     private Boolean suPasswordConfigured;
 
     /**
+     * 仅用于保存请求：为 true 时清除已保存的 su 密码（并关闭「默认提权」）。
+     * 因为 su 密码留空表示「不修改」，需要一个显式的清除开关。
+     */
+    private Boolean clearSuPassword;
+
+    /**
      * 远程中转根目录（上传先落到此目录再 cp 到目标）：每台服务器可独立配置。
      * 为空时回退到全局 deploy.staging-dir（默认 /tmp）。
      * 必须与登录账号对该目录有写权限，否则上传中转失败。
@@ -115,6 +121,7 @@ public class ServerConfig {
         c.setPassphrase(null);
         c.setSuPasswordConfigured(Boolean.valueOf(isNotBlank(suPassword)));
         c.setSuPassword(null);
+        c.setClearSuPassword(null);
         return c;
     }
 
@@ -136,6 +143,7 @@ public class ServerConfig {
         c.suUser = this.suUser;
         c.suPassword = this.suPassword;
         c.suPasswordConfigured = this.suPasswordConfigured;
+        c.clearSuPassword = this.clearSuPassword;
         c.stagingDir = this.stagingDir;
         c.createTime = this.createTime;
         c.updateTime = this.updateTime;
@@ -273,6 +281,14 @@ public class ServerConfig {
 
     public void setSuPasswordConfigured(Boolean suPasswordConfigured) {
         this.suPasswordConfigured = suPasswordConfigured;
+    }
+
+    public Boolean getClearSuPassword() {
+        return clearSuPassword;
+    }
+
+    public void setClearSuPassword(Boolean clearSuPassword) {
+        this.clearSuPassword = clearSuPassword;
     }
 
     public String getStagingDir() {

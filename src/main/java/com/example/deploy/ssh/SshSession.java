@@ -136,7 +136,15 @@ public class SshSession implements Closeable {
      * su 未启用时退化为普通 exec。
      */
     public CommandResult execPrivileged(ServerConfig cfg, String script) {
-        if (cfg == null || !cfg.isSuEnabled()) {
+        return execPrivileged(cfg, script, cfg != null && cfg.isSuEnabled());
+    }
+
+    /**
+     * 同上，但由调用方决定本次是否提权（终端里可手动切换「登录账号 / 提权账号」）。
+     * 只要求配置了 su 密码，不要求开启「默认提权」，这样用户可以不自动切 root、只在需要时手动切。
+     */
+    public CommandResult execPrivileged(ServerConfig cfg, String script, boolean useSu) {
+        if (!useSu || cfg == null) {
             return exec(script);
         }
         if (ShellUtil.isBlank(cfg.getSuPassword())) {
@@ -301,7 +309,15 @@ public class SshSession implements Closeable {
      * 阻塞直到命令结束（或被停止）。
      */
     public StreamingExec execStreaming(ServerConfig cfg, String script, OutputListener listener) {
-        if (cfg == null || !cfg.isSuEnabled() || ShellUtil.isBlank(cfg.getSuPassword())) {
+        return execStreaming(cfg, script, cfg != null && cfg.isSuEnabled(), listener);
+    }
+
+    /**
+     * 同上，但由调用方指定本次是否提权（终端里可以按命令选择「登录账号 / 提权账号」）。
+     * useSu 为 false 时即便服务器配置了 su 也按登录账号执行。
+     */
+    public StreamingExec execStreaming(ServerConfig cfg, String script, boolean useSu, OutputListener listener) {
+        if (!useSu || cfg == null || ShellUtil.isBlank(cfg.getSuPassword())) {
             return doExecStreaming(script, listener);
         }
         final String tmp = stagingPath("deploy-" + UUID.randomUUID().toString().replace("-", "") + ".sh");
@@ -459,6 +475,9 @@ public class SshSession implements Closeable {
             channel = (ChannelExec) session.openChannel("exec");
             channel.setCommand(command);
             channel.setPty(false);
+            // 显式给一个「空 stdin」：远端一旦读取输入就立即得到 EOF。
+            // 否则 su / passwd / sudo 之类等密码的交互命令会一直阻塞到超时（网页终端没法输入）。
+            channel.setInputStream(new ByteArrayInputStream(new byte[0]));
             InputStream stdout = channel.getInputStream();
             InputStream stderr = channel.getErrStream();
             channel.connect(Math.max(5, execTimeoutSeconds) * 1000);

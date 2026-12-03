@@ -3465,6 +3465,12 @@
       el.value = v === null || v === undefined ? '' : v;
     });
     $('f-suEnabled').checked = !!(server && server.suEnabled);
+    // 「清除已保存的 su 密码」只在编辑已有 su 密码的服务器时出现
+    $('f-clearSuPassword').checked = false;
+    var suClearWrap = $('suClearWrap');
+    if (suClearWrap) {
+      suClearWrap.style.display = (server && server.suPasswordConfigured) ? '' : 'none';
+    }
     $('f-dynamicCodeEnabled').checked = !!(server && server.dynamicCodeEnabled);
     if (!server) {
       $('f-port').value = 22;
@@ -3553,6 +3559,7 @@
     });
     body.port = parseInt(body.port, 10) || 22;
     body.suEnabled = $('f-suEnabled').checked;
+    body.clearSuPassword = $('f-clearSuPassword').checked;
     body.dynamicCodeEnabled = $('f-dynamicCodeEnabled').checked;
     var gsel = $('f-group');
     body.group = gsel ? gsel.value : '';
@@ -3571,6 +3578,8 @@
       if (current && currentTarget) {
         refreshStatus();
       }
+      // 提权配置可能刚改过（填了 su 密码 / 勾选默认提权），终端身份下拉随之刷新
+      syncCmdIdentity();
     }).catch(function (e) {
       toast(e.message, 'err');
     }).then(function () {
@@ -4335,6 +4344,8 @@
   var cmdCwd = '';
   /** 当前终端实际执行身份（su 提权后为 root 等目标用户，否则为登录账号） */
   var cmdUser = '';
+  /** 本终端是否用提权身份执行（服务器配置了 su 时可在工具栏切换；默认用提权） */
+  var cmdElevated = false;
   /** 命令历史上下键导航状态 */
   var cmdHistIdx = -1;
   var cmdHistDraft = '';
@@ -4344,15 +4355,73 @@
   var viBlock = null;
   var viDirty = false;
 
-  /** 执行身份初始值：服务器配置开启 su 时即为目标用户（默认 root） */
+  /** 该服务器是否配置了 su 凭据：只要填了 su 密码就能在终端里手动切提权，不要求勾选「默认提权」 */
+  function canSu() {
+    return !!(current && current.suPasswordConfigured);
+  }
+
+  /** 执行身份初始值：勾选了「默认提权」就用目标用户，否则用登录账号 */
   function initialCmdUser() {
     if (!current) {
       return '';
     }
-    if (current.suEnabled) {
+    if (canSu() && cmdElevated) {
       return current.suUser || 'root';
     }
     return current.username || '';
+  }
+
+  /** 提权目标用户（默认 root） */
+  function suTargetUser() {
+    return (current && (current.suUser || 'root')) || 'root';
+  }
+
+  /**
+   * 渲染「执行身份」下拉：服务器配置了 su 密码就出现（勾没勾「默认提权」都可以手动切），
+   * 选项文案带上真实账号名，让用户清楚当前这条命令是以谁的身份执行。
+   */
+  function renderCmdIdentity() {
+    var wrap = $('cmdIdWrap');
+    var sel = $('cmdIdentity');
+    if (!wrap || !sel) {
+      return;
+    }
+    if (!canSu()) {
+      wrap.style.display = 'none';
+      cmdElevated = false;
+      return;
+    }
+    var login = current.username || '登录账号';
+    var su = suTargetUser();
+    sel.innerHTML = '<option value="login">' + escapeHtml(login) + '（登录账号）</option>'
+      + '<option value="su">' + escapeHtml(su) + '（提权）</option>';
+    sel.value = cmdElevated ? 'su' : 'login';
+    wrap.style.display = 'inline-flex';
+    wrap.className = 'cmd-identity' + (cmdElevated ? ' elevated' : '');
+  }
+
+  /** 切换执行身份：同步提示符、徽章与下拉框样式 */
+  function setCmdElevated(elevated) {
+    cmdElevated = !!elevated && canSu();
+    cmdUser = initialCmdUser();
+    renderCmdIdentity();
+    updateCmdUser();
+    updateCmdPrompt();
+    if (canSu()) {
+      toast('执行身份：' + (cmdElevated ? suTargetUser() + '（提权）' : (current.username || '登录账号')), 'ok');
+    }
+  }
+
+  /** 保存服务器配置后按新配置重置终端默认身份（勾了「默认提权」才默认 root） */
+  function syncCmdIdentity() {
+    if (!current) {
+      return;
+    }
+    cmdElevated = !!(current.suEnabled && canSu());
+    cmdUser = initialCmdUser();
+    renderCmdIdentity();
+    updateCmdUser();
+    updateCmdPrompt();
   }
 
   function cmdHost() {
@@ -4397,12 +4466,15 @@
     if (user === 'root') {
       el.className = 'cmd-user root';
       el.title = '当前以 root 身份执行命令';
-    } else if (current && current.suEnabled) {
+    } else if (canSu() && cmdElevated) {
       el.className = 'cmd-user';
-      el.title = '以 ' + user + ' 身份执行';
+      el.title = '以 ' + user + ' 身份执行（提权）';
+    } else if (canSu()) {
+      el.className = 'cmd-user plain';
+      el.title = '以登录账号 ' + user + ' 身份执行；需要 root 可在工具栏「执行身份」里切换';
     } else {
       el.className = 'cmd-user plain';
-      el.title = '以登录账号 ' + user + ' 身份执行（未提权）。如需自动切换 root，请在「编辑配置 → 提权」中开启「登录后 su 切换」并填写密码。';
+      el.title = '以登录账号 ' + user + ' 身份执行。如需 root：在「编辑 → 提权」里填写 su 密码（不勾选「默认以提权账号执行」也能在终端手动切换）。';
     }
     updateCmdPrompt();
   }
@@ -4410,11 +4482,14 @@
   /** 清空终端内容并重置本地目录显示 */
   function resetCmdTerminal() {
     cmdCwd = '';
+    // 只有勾选了「默认以提权账号执行」才默认用提权身份；只填了密码的服务器默认仍是登录账号
+    cmdElevated = !!(current && current.suEnabled && canSu());
     cmdUser = initialCmdUser();
     $('cmdBlocks').innerHTML = '';
     hideCmdComplete();
     cmdHistIdx = -1;
     cmdHistDraft = '';
+    renderCmdIdentity();
     updateCmdCwd();
     updateCmdPrompt();
     updateCmdUser();
@@ -4464,7 +4539,8 @@
       // tail -f、top 等持续输出命令：SSE 流式实时打印，可点「停止」退出
       execStreamCommand(cmd, el);
     } else {
-      postJson('/api/servers/' + current.id + '/exec?command=' + encodeURIComponent(cmd), {})
+      postJson('/api/servers/' + current.id + '/exec?command=' + encodeURIComponent(cmd)
+        + '&elevated=' + (cmdElevated ? 'true' : 'false'), {})
         .then(function (r) {
           if (r.user) {
             cmdUser = r.user;
@@ -4549,7 +4625,8 @@
         });
     };
     var es = new EventSource('/api/servers/' + current.id + '/exec/stream?sessionId=' + sid
-      + '&command=' + encodeURIComponent(cmd));
+      + '&command=' + encodeURIComponent(cmd)
+      + '&elevated=' + (cmdElevated ? 'true' : 'false'));
     es.addEventListener('out', function (e) {
       el.out.textContent += e.data;
       $('cmdOutput').scrollTop = $('cmdOutput').scrollHeight;
@@ -4758,12 +4835,14 @@
     el.innerHTML = '';
   }
 
-  /** 展示补全候选列表（目录蓝色高亮，点击回填） */
-  function showCmdComplete(items) {
+  /** 展示补全候选列表（目录蓝色、命令琥珀色高亮，点击回填） */
+  function showCmdComplete(items, mode) {
     var el = $('cmdComplete');
+    var isCmd = mode === 'command';
     el.innerHTML = items.map(function (it) {
       var isDir = it.charAt(it.length - 1) === '/';
-      return '<span class="cmd-comp-item' + (isDir ? ' dir' : '') + '">' + escapeHtml(it) + '</span>';
+      return '<span class="cmd-comp-item' + (isDir ? ' dir' : (isCmd ? ' cmd' : '')) + '">'
+        + escapeHtml(it) + '</span>';
     }).join('');
     el.style.display = 'flex';
     Array.prototype.forEach.call(el.querySelectorAll('.cmd-comp-item'), function (n, i) {
@@ -4771,7 +4850,7 @@
         var input = $('cmdInput');
         var sp = input.value.lastIndexOf(' ');
         var head = sp >= 0 ? input.value.substring(0, sp + 1) : '';
-        input.value = head + shellQuoteToken(items[i]);
+        input.value = head + shellQuoteToken(items[i]) + (isCmd ? ' ' : '');
         hideCmdComplete();
         input.focus();
       };
@@ -4810,9 +4889,11 @@
     }
     var input = $('cmdInput');
     var txt = input.value;
-    postJson('/api/servers/' + current.id + '/exec/complete?input=' + encodeURIComponent(txt), {})
+    postJson('/api/servers/' + current.id + '/exec/complete?input=' + encodeURIComponent(txt)
+      + '&elevated=' + (cmdElevated ? 'true' : 'false'), {})
       .then(function (r) {
         var items = r.candidates || [];
+        var isCmd = r.mode === 'command';
         if (!items.length) {
           hideCmdComplete();
           return;
@@ -4821,14 +4902,15 @@
         var head = sp >= 0 ? txt.substring(0, sp + 1) : '';
         var prefix = sp >= 0 ? txt.substring(sp + 1) : txt;
         if (items.length === 1) {
-          input.value = head + shellQuoteToken(items[0]);
+          // 命令补全后补一个空格，直接接着敲参数；路径补全不加（目录已带 /，文件不需要）
+          input.value = head + shellQuoteToken(items[0]) + (isCmd ? ' ' : '');
           hideCmdComplete();
         } else {
           var common = longestCommonPrefix(items);
           if (common.length > prefix.length) {
             input.value = head + shellQuoteToken(common);
           }
-          showCmdComplete(items);
+          showCmdComplete(items, r.mode);
         }
         input.focus();
       })
@@ -5412,6 +5494,11 @@
     // 用户继续输入时隐藏补全候选列表
     $('cmdInput').addEventListener('input', function () {
       hideCmdComplete();
+    });
+    // 执行身份切换（登录账号 / 提权账号）：只影响之后执行的命令
+    $('cmdIdentity').addEventListener('change', function () {
+      setCmdElevated(this.value === 'su');
+      $('cmdInput').focus();
     });
 
     // SFTP 面板宽度拖拽（手柄在左侧边缘）

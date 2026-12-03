@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Java 发布管理平台</title>
-  <link rel="stylesheet" href="css/style.css?v=15">
+  <link rel="stylesheet" href="css/style.css?v=17">
 </head>
 <body>
 
@@ -170,7 +170,11 @@
             <span class="cmd-cwd-label">当前目录</span>
             <span class="cmd-cwd" id="cmdCwd">未连接</span>
             <span class="cmd-user" id="cmdUser" title="">—</span>
-            <span class="cmd-hint">在下方终端中直接输入命令，回车执行；输入 cd /opt/app 可切换目录</span>
+            <label class="cmd-identity" id="cmdIdWrap" style="display:none" title="选择本终端执行命令的身份：登录账号，或 su 提权后的账号（如 root）">
+              <span>执行身份</span>
+              <select id="cmdIdentity"></select>
+            </label>
+            <span class="cmd-hint">直接输入命令回车执行；cd 可切换目录；配置了「提权」的服务器可在工具栏切换「执行身份」</span>
             <button id="btnClearCmd">清空</button>
           </div>
           <div class="cmd-history" id="cmdHistory"></div>
@@ -179,7 +183,7 @@
             <div class="cmd-complete" id="cmdComplete" style="display:none"></div>
             <div class="cmd-inputline">
               <span class="cmd-prompt" id="cmdPrompt"></span>
-              <input type="text" id="cmdInput" autocomplete="off" spellcheck="false" placeholder="输入命令，回车执行；Tab 补全路径">
+              <input type="text" id="cmdInput" autocomplete="off" spellcheck="false" placeholder="输入命令，回车执行；Tab 补全命令 / 路径">
             </div>
           </div>
         </div>
@@ -307,7 +311,7 @@
       <div class="field full">
         <label>提权（登录后切换用户）</label>
         <div class="su-box">
-          <label class="check"><input type="checkbox" id="f-suEnabled"> 登录后使用 su 切换到其他用户（如 root）再执行操作</label>
+          <label class="check"><input type="checkbox" id="f-suEnabled"> 默认以提权账号执行（发布、启停、终端都默认用它，不用再手动切换）</label>
           <div class="row" style="margin-top:8px">
             <input type="text" id="f-suUser" placeholder="目标用户，默认 root" style="width:200px">
             <div class="pwd-wrap">
@@ -315,7 +319,13 @@
               <button type="button" class="pwd-eye" data-toggle="f-suPassword" title="显示密码">👁</button>
             </div>
           </div>
-          <div class="hint">适用于只能用普通账号 SSH 登录、需切 root 才有 /opt 等目录权限的场景。密码同样加密保存。</div>
+          <div class="hint">
+            <b>只想手动切换？</b>只填目标用户和 su 密码、<b>不勾选</b>即可：发布 / 启停仍用登录账号，
+            终端工具栏的「执行身份」里可随时切到提权账号。密码同样加密保存。
+          </div>
+          <label class="check" id="suClearWrap" style="display:none;margin-top:6px">
+            <input type="checkbox" id="f-clearSuPassword"> 清除已保存的 su 密码（保存后终端不再提供提权切换）
+          </label>
         </div>
       </div>
       <div class="field full">
@@ -918,6 +928,6 @@
   </div>
 </div>
 
-<script src="js/app.js?v=26"></script>
+<script src="js/app.js?v=30"></script>
 </body>
 </html>

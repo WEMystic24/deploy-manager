@@ -1757,6 +1757,39 @@ button.btn-restart:hover {
   border-color: #fcd34d;
 }
 
+/* 执行身份切换（登录账号 / 提权账号），只在服务器配置了 su 提权时显示 */
+.cmd-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-sub);
+}
+
+.cmd-identity select {
+  font-size: 12px;
+  font-family: inherit;
+  color: var(--text);
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 6px;
+  cursor: pointer;
+  outline: none;
+}
+
+.cmd-identity select:focus {
+  border-color: var(--primary);
+}
+
+/* 选的是提权账号时，下拉框用红字提示当前是 root 身份 */
+.cmd-identity.elevated select {
+  color: #b91c1c;
+  border-color: #fca5a5;
+  background: #fef2f2;
+  font-weight: 600;
+}
+
 .cmd-hint {
   font-size: 12px;
   color: var(--text-sub);
@@ -1860,6 +1893,16 @@ button.btn-restart:hover {
 }
 
 .cmd-comp-item.dir:hover {
+  color: #fff;
+}
+
+/* 命令名候选（行首 / 管道后 / sudo 后按 Tab 出现），与文件、目录区分开 */
+.cmd-comp-item.cmd {
+  color: #fbbf24;
+  font-weight: 600;
+}
+
+.cmd-comp-item.cmd:hover {
   color: #fff;
 }
 

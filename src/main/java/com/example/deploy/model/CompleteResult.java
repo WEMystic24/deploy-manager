@@ -13,6 +13,8 @@ public class CompleteResult {
     private String cwd;
     /** 候选列表（目录带 / 后缀，目录在前、文件在后） */
     private List<String> candidates = new ArrayList<String>();
+    /** 本次补全的类型：command = 命令名（补完后前端自动加空格），path = 文件/目录路径 */
+    private String mode = "path";
 
     public String getCwd() {
         return cwd;
@@ -20,6 +22,14 @@ public class CompleteResult {
 
     public void setCwd(String cwd) {
         this.cwd = cwd;
+    }
+
+    public String getMode() {
+        return mode;
+    }
+
+    public void setMode(String mode) {
+        this.mode = mode;
     }
 
     public List<String> getCandidates() {

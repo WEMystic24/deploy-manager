@@ -58,6 +58,14 @@ public class CommandController {
     /** 形如 cd、cd /opt/app、cd ~、cd - 的目录切换命令（整条命令即 cd） */
     private static final Pattern CD_PATTERN = Pattern.compile("^\\s*cd(\\s+.*)?$");
 
+    /** 裸 su：su、su -、su - root、su root（带 -c / -s 的不算，那些可以非交互执行） */
+    private static final Pattern INTERACTIVE_SU = Pattern.compile("^\\s*su(\\s+(-\\s*)?([\\w.@-]+)?)?\\s*$");
+
+    /** 输出里出现这些字样，说明命令在等密码 / 需要真终端 */
+    private static final Pattern TTY_PROMPT_HINT = Pattern.compile(
+            "(?i)(password:|password for|no tty present|terminal is required|must be run from a terminal"
+                    + "|not a terminal|askpass|密码[：:]|需要密码|认证失败|鉴定故障|authentication failure)");
+
     /** 每台服务器（serverId）的终端当前目录，内存态，服务重启后回到登录默认目录 */
     private final ConcurrentMap<String, String> cwdCache = new ConcurrentHashMap<String, String>();
 
@@ -85,7 +93,8 @@ public class CommandController {
     @PostMapping("/exec")
     public R<CommandResult> exec(@PathVariable("id") String id,
                                  @RequestParam("command") String command,
-                                 @RequestParam(value = "reset", required = false) Boolean reset) {
+                                 @RequestParam(value = "reset", required = false) Boolean reset,
+                                 @RequestParam(value = "elevated", required = false) Boolean elevated) {
         if (ShellUtil.isBlank(command)) {
             throw new IllegalArgumentException("命令不能为空");
         }
@@ -95,17 +104,88 @@ public class CommandController {
         }
         ServerConfig cfg = store.getForConnect(id);
         long begin = System.currentTimeMillis();
+        boolean useSu = resolveElevated(cfg, elevated);
+        // 裸 su（su / su - / su - root）：要交互输入密码，网页终端给不了输入，直接说明原因，
+        // 否则会一直卡在「执行中」直到超时
+        if (INTERACTIVE_SU.matcher(cmd).matches()) {
+            CommandResult r = suUnsupportedResult(cfg, id, cmd, useSu);
+            operationLogService.record(cfg, "EXEC", false, System.currentTimeMillis() - begin, "交互式 su 不支持");
+            return R.ok(r);
+        }
         try (SshSession s = sshService.open(cfg)) {
             CommandResult r = isCdCommand(cmd)
-                    ? execCd(s, cfg, id, cmd)
-                    : execAtCwd(s, cfg, id, cmd);
+                    ? execCd(s, cfg, id, cmd, useSu)
+                    : execAtCwd(s, cfg, id, cmd, useSu);
             truncate(r);
+            addTtyHint(r);
             operationLogService.record(cfg, "EXEC", r.isSuccess(), System.currentTimeMillis() - begin,
                     ShellUtil.abbreviate(cmd, 200));
             return R.ok(r);
         } catch (Exception e) {
             operationLogService.record(cfg, "EXEC", false, System.currentTimeMillis() - begin, e.getMessage());
             throw e;
+        }
+    }
+
+    /**
+     * 本次执行是否用 su 提权：
+     * <ul>
+     *   <li>前端传了 elevated（终端里的「执行身份」下拉）→ 以它为准，只要配置了 su 密码就允许，
+     *       不要求开启「默认提权」，这样可以不自动切 root、只在需要时手动切；</li>
+     *   <li>没传（旧页面 / 发布等其它入口）→ 沿用服务器配置的「默认提权」。</li>
+     * </ul>
+     */
+    private boolean resolveElevated(ServerConfig cfg, Boolean elevated) {
+        if (cfg == null || ShellUtil.isBlank(cfg.getSuPassword())) {
+            return false;
+        }
+        return elevated != null ? elevated : cfg.isSuEnabled();
+    }
+
+    /** 是否配置了 su 凭据（有密码即可手动提权，不要求勾选「默认提权」） */
+    private boolean suConfigured(ServerConfig cfg) {
+        return cfg != null && ShellUtil.isNotBlank(cfg.getSuPassword());
+    }
+
+    /**
+     * 构造「交互式 su 不支持」的结果：按服务器是否已开启 su 提权给出不同建议，
+     * 直接显示在终端输出里，而不是让用户对着「执行中」等 3 分钟超时。
+     */
+    private CommandResult suUnsupportedResult(ServerConfig cfg, String id, String cmd, boolean useSu) {
+        CommandResult r = new CommandResult(cmd);
+        r.setExitCode(1);
+        StringBuilder sb = new StringBuilder();
+        if (useSu) {
+            sb.append("当前终端已是提权身份（").append(cfg.effectiveSuUser()).append("），不需要再敲 su。");
+        } else if (suConfigured(cfg)) {
+            sb.append("当前终端选的是「登录账号」身份，所以 su 无法执行（网页终端不能输入密码）。\n")
+              .append("把终端工具栏的「执行身份」切到 ")
+              .append(cfg.effectiveSuUser()).append("（提权）即可，不用敲 su。");
+        } else {
+            sb.append("网页终端不支持交互式 su（无法输入密码），所以这条命令不会执行。\n")
+              .append("需要 root 权限，二选一：\n")
+              .append("  1) 打开该服务器的「编辑」→「提权（登录后切换用户）」勾选并填写 su 密码，\n")
+              .append("     之后终端与发布的所有命令都会以 root 执行；\n")
+              .append("  2) 用免密 sudo：sudo -n <命令>（需要该账号已配置 NOPASSWD）。");
+        }
+        r.setStderr(sb.toString());
+        r.setUser(execUser(cfg, useSu));
+        String cwd = cwdCache.get(id);
+        r.setCwd(cwd);
+        return r;
+    }
+
+    /** 输出里出现密码 / TTY 提示时，追加一句网页终端的能力说明，避免用户以为是卡住 */
+    private void addTtyHint(CommandResult r) {
+        if (r == null || r.isSuccess()) {
+            return;
+        }
+        String out = (r.getStdout() == null ? "" : r.getStdout())
+                + " " + (r.getStderr() == null ? "" : r.getStderr());
+        if (TTY_PROMPT_HINT.matcher(out).find()) {
+            String tip = "\n[提示] 该命令需要交互输入（密码 / 终端 TTY），网页终端不支持；"
+                    + "需要 root 请在服务器配置里开启 su 提权，或使用免密 sudo -n。";
+            r.setStderr((r.getStderr() == null ? "" : r.getStderr()) + tip);
         }
     }
 
@@ -117,18 +197,29 @@ public class CommandController {
     }
 
     /**
-     * Tab 自动补全：解析输入行最后一个词作为前缀，在终端当前目录（cwd）下用
-     * {@code compgen} 匹配候选路径。cd 类命令只补全目录，其他命令补全文件与目录。
-     * 目录候选以 "/" 结尾。补全失败时静默返回空候选，不影响终端使用。
+     * Tab 自动补全：解析输入行最后一个词作为前缀。
+     * <ul>
+     *   <li><b>命令位</b>（行首、管道 / &amp;&amp; / ; 之后、sudo / nohup 等前缀命令之后）：
+     *       用 {@code compgen -c} 补全命令名；</li>
+     *   <li><b>参数位</b>：在终端当前目录（cwd）下用 {@code compgen} 匹配候选路径，
+     *       cd 类命令只补全目录，其他命令补全文件与目录；目录候选以 "/" 结尾。</li>
+     * </ul>
+     * 补全失败时静默返回空候选，不影响终端使用。
      */
     @PostMapping("/exec/complete")
     public R<CompleteResult> complete(@PathVariable("id") String id,
-                                      @RequestParam("input") String input) {
+                                      @RequestParam("input") String input,
+                                      @RequestParam(value = "elevated", required = false) Boolean elevated) {
         ServerConfig cfg = store.getForConnect(id);
+        boolean useSu = resolveElevated(cfg, elevated);
         String prefix = lastToken(input);
         boolean dirOnly = isCdCommand(ShellUtil.trimToEmpty(input));
+        boolean commandPos = !dirOnly && isCommandPosition(input);
         try (SshSession s = sshService.open(cfg)) {
-            return R.ok(completeAtCwd(s, cfg, id, prefix, dirOnly));
+            if (commandPos) {
+                return R.ok(completeCommand(s, cfg, id, prefix, useSu));
+            }
+            return R.ok(completeAtCwd(s, cfg, id, prefix, dirOnly, useSu));
         }
     }
 
@@ -140,8 +231,10 @@ public class CommandController {
     @GetMapping("/exec/stream")
     public SseEmitter stream(@PathVariable("id") String id,
                              @RequestParam("command") String command,
-                             @RequestParam("sessionId") String sessionId) {
+                             @RequestParam("sessionId") String sessionId,
+                             @RequestParam(value = "elevated", required = false) Boolean elevated) {
         ServerConfig cfg = store.getForConnect(id);
+        final boolean useSu = resolveElevated(cfg, elevated);
         String cwd = cwdCache.get(id);
         final String cmd = command.trim();
         final String full = ShellUtil.isNotBlank(cwd)
@@ -166,7 +259,7 @@ public class CommandController {
                 SshSession.StreamingExec se = null;
                 try (SshSession s = sshService.open(cfg)) {
                     final SshSession.StreamingExec[] holder = new SshSession.StreamingExec[1];
-                    se = s.execStreaming(cfg, full, new SshSession.OutputListener() {
+                    se = s.execStreaming(cfg, full, useSu, new SshSession.OutputListener() {
                         @Override
                         public void onOutput(String chunk) {
                             try {
@@ -235,7 +328,7 @@ public class CommandController {
 
     /** 在终端 cwd 下执行 compgen 匹配候选，返回目录（带 / 后缀）+ 文件 */
     private CompleteResult completeAtCwd(SshSession s, ServerConfig cfg, String id,
-                                         String prefix, boolean dirOnly) {
+                                         String prefix, boolean dirOnly, boolean useSu) {
         String cwd = cwdCache.get(id);
         CompleteResult out = new CompleteResult();
         out.setCwd(cwd);
@@ -250,7 +343,7 @@ public class CommandController {
                   .append("compgen -f -- ").append(ShellUtil.quote(prefix)).append("; ");
         }
         script.append("echo '__COMP_E__'");
-        CommandResult r = s.execPrivileged(cfg, script.toString());
+        CommandResult r = run(s, cfg, script.toString(), useSu);
         if (!r.isSuccess()) {
             return out;
         }
@@ -268,6 +361,48 @@ public class CommandController {
         }
         out.setCandidates(candidates);
         return out;
+    }
+
+    /**
+     * 命令位补全：列出登录 shell 里可执行的命令（PATH 里的可执行文件 + shell 内建）中以 prefix 开头的项。
+     * 与执行环境一致——走 login shell，PATH 与真正执行命令时相同。
+     */
+    private CompleteResult completeCommand(SshSession s, ServerConfig cfg, String id, String prefix, boolean useSu) {
+        CompleteResult out = new CompleteResult();
+        out.setCwd(cwdCache.get(id));
+        out.setMode("command");
+        // 空前缀（如刚敲完 "sudo "）不列全部命令：几千条既慢又没法选
+        if (ShellUtil.isBlank(prefix)) {
+            return out;
+        }
+        String script = "echo '__COMP_C__'; compgen -c -- " + ShellUtil.quote(prefix)
+                + " 2>/dev/null | sort -u | head -n 300; echo '__COMP_E__'";
+        CommandResult r = run(s, cfg, script, useSu);
+        if (!r.isSuccess()) {
+            return out;
+        }
+        List<String> candidates = new ArrayList<String>();
+        parseCompCommands(r.getOutput(), candidates);
+        out.setCandidates(candidates);
+        return out;
+    }
+
+    /** 解析命令补全输出：__COMP_C__ 与 __COMP_E__ 之间的每一行是一个命令名 */
+    private void parseCompCommands(String out, List<String> candidates) {
+        if (out == null) {
+            return;
+        }
+        boolean inCmds = false;
+        for (String line : out.split("\n")) {
+            String t = line.trim();
+            if ("__COMP_C__".equals(t)) {
+                inCmds = true;
+            } else if ("__COMP_E__".equals(t)) {
+                inCmds = false;
+            } else if (inCmds && t.length() > 0) {
+                candidates.add(t);
+            }
+        }
     }
 
     /** 解析 compgen 输出：__COMP_D__ 段为目录、__COMP_F__ 段为文件（su 密码提示等噪声行被忽略） */
@@ -303,11 +438,84 @@ public class CommandController {
         return CD_PATTERN.matcher(cmd).matches();
     }
 
+    /** 这些词后面跟的仍然是「命令名」（sudo ls、nohup java …），补全时应按命令补 */
+    private static final Set<String> PREFIX_COMMANDS = new LinkedHashSet<String>(java.util.Arrays.asList(
+            "sudo", "doas", "su", "nohup", "time", "exec", "command", "builtin", "env", "watch", "xargs", "do", "then"));
+
+    /** 命令分隔符：它们后面是新的一条命令 */
+    private static final Set<String> COMMAND_SEPARATORS = new LinkedHashSet<String>(java.util.Arrays.asList(
+            "|", "||", "&&", ";", "&", "(", "{"));
+
+    /**
+     * 判断光标所在的那个词是不是「命令名」的位置（决定 Tab 时补命令还是补路径）：
+     * <ol>
+     *   <li>行首（还没敲任何词）；</li>
+     *   <li>管道 / &amp;&amp; / ; 等分隔符之后，如 {@code cat a.log | gr}；</li>
+     *   <li>sudo / nohup / time 等前缀命令之后（允许带少量参数，如 {@code sudo -u root}）。</li>
+     * </ol>
+     * 其余情况都按路径补全。
+     */
+    private boolean isCommandPosition(String input) {
+        String s = input == null ? "" : input;
+        // 去掉尾部空白，取「光标前最后一个词」与它前面的部分
+        String trimmed = s.replaceAll("\\s+$", "");
+        if (trimmed.isEmpty()) {
+            return true;
+        }
+        int sp = -1;
+        for (int i = trimmed.length() - 1; i >= 0; i--) {
+            char c = trimmed.charAt(i);
+            if (c == ' ' || c == '\t') {
+                sp = i;
+                break;
+            }
+        }
+        String before = sp >= 0 ? trimmed.substring(0, sp).trim() : "";
+        String last = sp >= 0 ? trimmed.substring(sp + 1) : trimmed;
+        // 行首：第一个词就是命令名
+        if (before.isEmpty()) {
+            return true;
+        }
+        // 还没敲完的分隔符（如 "cat x |" 且光标紧跟其后）也算命令位
+        if (endsWithSeparator(last)) {
+            return true;
+        }
+        String[] words = before.split("\\s+");
+        if (words.length == 0) {
+            return true;
+        }
+        String lastWord = words[words.length - 1];
+        // 分隔符可能黏在前一个词上（echo hi; systemc、make && tar）
+        if (COMMAND_SEPARATORS.contains(lastWord) || endsWithSeparator(lastWord)) {
+            return true;
+        }
+        // sudo -u root <Tab> 之类：首词是前缀命令，且后面只有它自己的选项 / 选项值
+        if (!PREFIX_COMMANDS.contains(words[0])) {
+            return false;
+        }
+        if (words.length == 1) {
+            return true;
+        }
+        if (words.length == 2) {
+            return words[1].startsWith("-");
+        }
+        return words.length == 3 && words[1].startsWith("-") && !words[2].startsWith("-");
+    }
+
+    /** 词尾是否为命令分隔符（| ; & ( {），用于识别 "cat a.log |" / "echo hi;" 这类命令位 */
+    private static boolean endsWithSeparator(String w) {
+        if (w == null || w.isEmpty()) {
+            return false;
+        }
+        char c = w.charAt(w.length() - 1);
+        return c == '|' || c == ';' || c == '&' || c == '(' || c == '{';
+    }
+
     /**
      * 执行 cd：切换到目标目录并 pwd 确认，成功后更新该服务器的 cwd；
      * 失败时保留原目录并把错误作为输出返回。
      */
-    private CommandResult execCd(SshSession s, ServerConfig cfg, String id, String cmd) {
+    private CommandResult execCd(SshSession s, ServerConfig cfg, String id, String cmd, boolean useSu) {
         String target = cmd.length() > 2 ? cmd.substring(cmd.indexOf("cd") + 2).trim() : "";
         String base = cwdCache.get(id);
         String dirCmd;
@@ -328,8 +536,8 @@ public class CommandController {
         String full = ShellUtil.isNotBlank(base)
                 ? "cd " + ShellUtil.quote(base) + " && " + dirCmd
                 : dirCmd;
-        CommandResult r = s.execPrivileged(cfg, full);
-        r.setUser(execUser(cfg));
+        CommandResult r = run(s, cfg, full, useSu);
+        r.setUser(execUser(cfg, useSu));
         if (r.isSuccess()) {
             // 分隔符前是 pwd 结果（su 提权时最前面可能有「密码：」提示，取最后非空行）；
             // 分隔符后是 ls -F 列出的目录内容
@@ -354,20 +562,33 @@ public class CommandController {
     }
 
     /** 在 cwd 目录下执行普通命令，并把所在目录带回结果 */
-    private CommandResult execAtCwd(SshSession s, ServerConfig cfg, String id, String cmd) {
+    private CommandResult execAtCwd(SshSession s, ServerConfig cfg, String id, String cmd, boolean useSu) {
         String cwd = cwdCache.get(id);
         String full = ShellUtil.isNotBlank(cwd)
                 ? "cd " + ShellUtil.quote(cwd) + " && " + cmd
                 : cmd;
-        CommandResult r = s.execPrivileged(cfg, full);
+        CommandResult r = run(s, cfg, full, useSu);
         r.setCwd(cwd);
-        r.setUser(execUser(cfg));
+        r.setUser(execUser(cfg, useSu));
         return r;
+    }
+
+    /** 按所选身份执行：useSu 时走 su 提权（root），否则用登录账号直接执行 */
+    private CommandResult run(SshSession s, ServerConfig cfg, String script, boolean useSu) {
+        return useSu ? s.execPrivileged(cfg, script, true) : s.exec(script);
     }
 
     /** 命令实际执行身份：开启 su 提权时为目标用户（默认 root），否则为登录账号 */
     private String execUser(ServerConfig cfg) {
-        return cfg.isSuEnabled() ? cfg.effectiveSuUser() : cfg.getUsername();
+        return execUser(cfg, cfg != null && cfg.isSuEnabled());
+    }
+
+    /** 命令实际执行身份（按本次选择）：useSu 时为提权目标用户，否则为登录账号 */
+    private String execUser(ServerConfig cfg, boolean useSu) {
+        if (cfg == null) {
+            return "";
+        }
+        return useSu ? cfg.effectiveSuUser() : cfg.getUsername();
     }
 
     /** 取输出中最后一个非空行（su 提权时前面可能有「密码：」提示，需取最后的 pwd 结果） */
