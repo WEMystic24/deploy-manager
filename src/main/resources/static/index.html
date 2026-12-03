@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Java 发布管理平台</title>
-  <link rel="stylesheet" href="css/style.css?v=13">
+  <link rel="stylesheet" href="css/style.css?v=14">
 </head>
 <body>
 
@@ -66,6 +66,11 @@
             <h3 class="section" style="margin:0">发布配置</h3>
             <div class="meta" style="color:var(--text-sub);font-size:12px">
               每个发布配置独立管理发布目录 / jar / 启动参数，可分别发布不同的 jar 包
+              <span class="dot-legend" title="卡片左侧圆点表示该配置的运行状态（与是否选中无关）">
+                <span class="li"><span class="dot run"></span>运行中</span>
+                <span class="li"><span class="dot stop"></span>已停止</span>
+                <span class="li"><span class="dot err"></span>异常</span>
+              </span>
             </div>
           </div>
           <div class="btns">
@@ -913,6 +918,6 @@
   </div>
 </div>
 
-<script src="js/app.js?v=23"></script>
+<script src="js/app.js?v=24"></script>
 </body>
 </html>

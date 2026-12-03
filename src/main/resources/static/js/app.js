@@ -18,6 +18,11 @@
   var currentTarget = null;
   var autoLogTimer = null;
   var sftpCurrentPath = '';
+  var targetStates = {};         // targetId -> AppStatus（卡片左侧状态点：运行中 / 已停止 / 异常）
+  var statusPollTimer = null;    // 卡片状态点的定时刷新（本服务器全部配置，一次请求）
+  var statusReqSeq = 0;          // 批量状态请求序号，避免切换服务器后旧响应覆盖新状态
+  var statusReqBusy = false;     // 批量状态请求是否在途（服务器不可达时一次要等连接超时，避免叠请求）
+  var statusReqServerId = '';    // 在途请求属于哪台服务器（换服务器时允许立即发起新请求）
 
   // ------------------------------------------------------------ 基础工具
 
@@ -729,6 +734,8 @@
       $('sftpPanel').style.display = 'none';
       targets = [];
       currentTarget = null;
+      targetStates = {};
+      stopStatusPoll();
       renderTargets();
     }
   }
@@ -772,8 +779,17 @@
       if (currentTarget) {
         rememberId(LAST_TARGET_KEY, currentTarget.id);
       }
+      // 清理已不存在的配置的旧状态，避免删掉再新建同名配置时误用旧状态
+      var live = {};
+      targets.forEach(function (t) { live[t.id] = true; });
+      Object.keys(targetStates).forEach(function (k) {
+        if (!live[k]) { delete targetStates[k]; }
+      });
       renderTargets();
       renderPanel();
+      // 全部配置的运行状态（卡片左侧状态点）：一次请求查完整台服务器，随后定时刷新
+      loadTargetStates();
+      startStatusPoll();
       return targets;
     }).catch(function (e) {
       toast(e.message, 'err');
@@ -807,6 +823,93 @@
           + (t.lastDeployTime ? '<b>' + escapeHtml(t.lastDeployTime) + '</b>' : '从未发布');
       });
     }).catch(function () { /* 只是展示信息，失败静默 */ });
+  }
+
+  /**
+   * 卡片左侧状态点：只反映「运行状态」，与是否选中无关。
+   * 运行中 = 绿点，已停止 = 灰点，异常 / 连接失败 = 红点，尚未查到 = 灰点（title 说明查询中）。
+   * 前端配置（静态资源）没有常驻进程，固定灰点。
+   */
+  function targetDotClass(t) {
+    var st = t ? targetStates[t.id] : null;
+    // 连接失败优先判红：这时连「有没有进程」都查不到，前端配置也一样是异常
+    if (st && st.connected === false) {
+      return ' err';
+    }
+    if (t && t.type === 'frontend') {
+      return ' stop';
+    }
+    return st && st.running ? ' run' : ' stop';
+  }
+
+  function targetDotTitle(t) {
+    var st = t ? targetStates[t.id] : null;
+    if (st && st.connected === false) {
+      return '异常：' + (st.message || 'SSH 连接失败');
+    }
+    if (t && t.type === 'frontend') {
+      return '前端发布配置（静态资源），没有常驻进程';
+    }
+    if (!st) {
+      return '状态未知（正在查询运行状态…）';
+    }
+    if (st.running) {
+      return '运行中' + (st.pid ? '（PID ' + st.pid + '）' : '');
+    }
+    return '已停止（进程不存在）';
+  }
+
+  /** 把一条状态写进缓存并就地更新对应卡片的点（不重建卡片，避免打断操作） */
+  function applyTargetState(tid, st) {
+    if (!tid || !st) { return; }
+    targetStates[tid] = st;
+    var el = $('tdot-' + tid);
+    if (!el) { return; }
+    var t = targets.filter(function (x) { return x.id === tid; })[0] || { id: tid };
+    el.className = 'dot' + targetDotClass(t);
+    el.title = targetDotTitle(t);
+  }
+
+  /** 批量拉取当前服务器所有发布配置的运行状态（后端复用同一条 SSH 连接） */
+  function loadTargetStates() {
+    if (!current || !targets.length) {
+      return Promise.resolve();
+    }
+    var sid = current.id;
+    // 同一台服务器上一次查询还没回来（多半是连不上、在等超时）：跳过，避免请求堆积
+    if (statusReqBusy && statusReqServerId === sid) {
+      return Promise.resolve();
+    }
+    var seq = ++statusReqSeq;
+    statusReqBusy = true;
+    statusReqServerId = sid;
+    return getJson('/api/apps/statuses?serverId=' + encodeURIComponent(sid)).then(function (map) {
+      // 切换过服务器 / 已有更新的请求 → 丢弃这次结果
+      if (seq !== statusReqSeq || !current || current.id !== sid) { return; }
+      Object.keys(map || {}).forEach(function (tid) {
+        applyTargetState(tid, map[tid]);
+      });
+    }).catch(function () { /* 状态点只是辅助信息，失败不打扰用户 */ }).then(function () {
+      if (statusReqServerId === sid) {
+        statusReqBusy = false;
+      }
+    });
+  }
+
+  /** 状态点定时刷新：30 秒一次，页面隐藏时跳过，避免后台标签页白跑 */
+  function startStatusPoll() {
+    stopStatusPoll();
+    statusPollTimer = setInterval(function () {
+      if (document.hidden || !current || !targets.length) { return; }
+      loadTargetStates();
+    }, 30000);
+  }
+
+  function stopStatusPoll() {
+    if (statusPollTimer) {
+      clearInterval(statusPollTimer);
+      statusPollTimer = null;
+    }
   }
 
   /** 渲染发布配置卡片列表：每个发布配置独立操作（上传 / 本机路径 / 启停 / 回滚 / 编辑 / 删除） */
@@ -857,7 +960,7 @@
         + '<button class="danger" data-act="del">删除</button>';
       card.innerHTML = '<div class="target-head">'
         + '<label class="target-sel" title="勾选后可用「并行一键发布」批量发布（跨服务器同时开始）"><input type="checkbox" class="target-check"' + (selectedTargetIds[t.id] ? ' checked' : '') + '></label>'
-        + '<span class="dot" id="tdot-' + t.id + '"></span>'
+        + '<span class="dot' + targetDotClass(t) + '" id="tdot-' + t.id + '" title="' + escapeHtml(targetDotTitle(t)) + '"></span>'
         + '<span class="target-name">' + escapeHtml(t.name || '未命名') + '</span>'
         + '<span class="target-meta">' + escapeHtml(meta) + '</span>'
         + '<span class="target-btns">' + btns + '</span></div>'
@@ -1807,11 +1910,8 @@
       return '<div class="stat' + (c[2] ? ' ' + c[2] : '') + '"><div class="k">' + c[0] + '</div><div class="v">' + c[1] + '</div></div>';
     }).join('');
 
-    // 发布配置卡片上的状态点：按运行状态着色
-    var tdot = $('tdot-' + st.targetId);
-    if (tdot) {
-      tdot.className = 'dot ' + (!st.connected ? 'err' : (st.running ? 'run' : ''));
-    }
+    // 发布配置卡片上的状态点：按运行状态着色（绿=运行中 / 灰=已停止 / 红=异常或连接失败）
+    applyTargetState(st.targetId, st);
     // 服务器列表状态点：连接成功即绿色
     var dot = $('dot-' + st.serverId);
     if (dot) {
@@ -1848,6 +1948,8 @@
     }
     toast(result.message + '（' + result.costMs + 'ms）', result.success ? 'ok' : 'err');
     refreshStatus();
+    // 任务结束后整台服务器的运行状态都可能变化（批量发布等），顺带刷一次状态点
+    loadTargetStates();
   }
 
   /** 在结果区展示错误横幅（连接中断等无完整步骤结果时使用） */
@@ -4877,6 +4979,13 @@
   document.addEventListener('DOMContentLoaded', function () {
     bindPwdEyes();
     loadServers(false);
+
+    // 从后台切回来时立刻补一次状态点，不用等下一个 30 秒周期
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && current && targets.length) {
+        loadTargetStates();
+      }
+    });
 
     $('btnExport').onclick = exportConfig;
     $('btnImport').onclick = function () {

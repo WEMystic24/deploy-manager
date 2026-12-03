@@ -477,20 +477,47 @@ button:disabled {
   border-color: #fde68a;
 }
 
+/* 状态点：灰=已停止 / 未知，绿=运行中，红=异常或连接失败 */
 .dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
   display: inline-block;
+  flex: none;
   background: #cbd5e1;
+  box-shadow: 0 0 0 3px rgba(148, 163, 184, .16);
+  transition: background .2s, box-shadow .2s;
 }
 
 .dot.run {
   background: var(--success);
+  box-shadow: 0 0 0 3px rgba(22, 163, 74, .16);
+}
+
+.dot.stop {
+  background: #cbd5e1;
+  box-shadow: 0 0 0 3px rgba(148, 163, 184, .16);
 }
 
 .dot.err {
   background: var(--danger);
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, .18);
+}
+
+/* 发布配置标题旁的图例：说明状态点含义 */
+.dot-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  margin-left: 12px;
+  color: #64748b;
+  font-size: 12px;
+}
+
+.dot-legend .li {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 
 .cards {

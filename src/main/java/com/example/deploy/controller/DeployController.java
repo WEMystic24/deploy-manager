@@ -185,6 +185,15 @@ public class DeployController {
         return R.ok(deployService.status(targetId));
     }
 
+    /**
+     * 批量状态（发布配置列表左侧状态点用）：一次返回该服务器下所有发布配置的运行状态。
+     * 后端复用同一条 SSH 连接，比前端逐个查询轻得多。
+     */
+    @GetMapping("/apps/statuses")
+    public R<Map<String, AppStatus>> statuses(@RequestParam("serverId") String serverId) {
+        return R.ok(deployService.statuses(serverId));
+    }
+
     @GetMapping("/apps/{targetId}/log")
     public R<String> log(@PathVariable("targetId") String targetId,
                          @RequestParam(value = "lines", defaultValue = "200") int lines,

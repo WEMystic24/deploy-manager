@@ -1304,6 +1304,88 @@ public class DeployService {
     public AppStatus status(String targetId) {
         ServerConfig config = resolveConfig(targetId);
         DeployTarget target = resolveTarget(targetId);
+        AppStatus status = baseStatus(config, target);
+        SshSession session = null;
+        try {
+            session = sshService.open(config);
+            status.setConnected(true);
+            fillRunningStatus(status, target, config, session);
+            return status;
+        } catch (Exception e) {
+            status.setConnected(false);
+            status.setRunning(false);
+            status.setMessage("连接失败: " + e.getMessage());
+            return status;
+        } finally {
+            closeQuietly(session);
+        }
+    }
+
+    /**
+     * 批量状态：在一台服务器上用<b>一次 SSH 连接</b>顺序查完它下面所有发布配置的运行状态，
+     * 供列表卡片左侧的状态点使用（运行中 / 已停止 / 异常）。
+     *
+     * <p>相比前端逐个调 {@link #status(String)}，8 个配置也只要 1 次登录，
+     * 轮询时对服务器几乎无压力。</p>
+     *
+     * <p>两种情况不返回该配置的状态（前端保留上一次的状态点，不会误报红点）：
+     * 前端静态资源配置（没有进程）、开启动态码但当前既无有效动态码也无存活连接。</p>
+     */
+    public Map<String, AppStatus> statuses(String serverId) {
+        Map<String, AppStatus> result = new LinkedHashMap<String, AppStatus>();
+        ServerConfig config = store.getForConnect(serverId);
+        if (config == null) {
+            throw new IllegalArgumentException("服务器不存在");
+        }
+        List<DeployTarget> list = targetStore.listByServer(serverId);
+        if (list == null || list.isEmpty()) {
+            return result;
+        }
+        if (config.isDynamicCodeEnabled() && !dynamicCodeStore.hasValid(config.getId())
+                && !sshService.hasLiveConnection(config)) {
+            return result;
+        }
+        SshSession session = null;
+        try {
+            session = sshService.open(config);
+        } catch (Exception e) {
+            for (DeployTarget t : list) {
+                AppStatus st = baseStatus(config, t);
+                st.setConnected(false);
+                st.setRunning(false);
+                st.setMessage("连接失败: " + e.getMessage());
+                result.put(t.getId(), st);
+            }
+            return result;
+        }
+        try {
+            for (DeployTarget t : list) {
+                AppStatus st = baseStatus(config, t);
+                st.setConnected(true);
+                if ("frontend".equals(t.getType())) {
+                    // 前端静态资源没有常驻进程，状态点保持灰点（不参与运行/异常判断）
+                    st.setRunning(false);
+                    st.setMessage("前端发布（无进程状态）");
+                    result.put(t.getId(), st);
+                    continue;
+                }
+                try {
+                    fillRunningStatus(st, t, config, session);
+                } catch (Exception e) {
+                    st.setConnected(false);
+                    st.setRunning(false);
+                    st.setMessage("查询失败: " + e.getMessage());
+                }
+                result.put(t.getId(), st);
+            }
+        } finally {
+            closeQuietly(session);
+        }
+        return result;
+    }
+
+    /** 状态对象里那些与 SSH 无关的字段（配置本身的信息），单独出来后单个 / 批量查询共用 */
+    private AppStatus baseStatus(ServerConfig config, DeployTarget target) {
         AppStatus status = new AppStatus();
         status.setServerId(config.getId());
         status.setServerName(config.getName());
@@ -1314,37 +1396,29 @@ public class DeployService {
         status.setStartCommand(target.displayStartCommand());
         status.setLogFile(target.effectiveInfoLogFile());
         status.setErrorLogFile(target.effectiveErrorLogFile());
-        SshSession session = null;
-        try {
-            session = sshService.open(config);
-            status.setConnected(true);
-            CommandResult r = exec(session, config, statusScript(target));
-            Map<String, String> kv = parseKv(r.getOutput());
-            String pid = kv.get("PID");
-            status.setRunning(ShellUtil.isNotBlank(pid));
-            status.setPid(pid);
-            status.setPids(kv.get("PIDS"));
-            status.setStartTime(kv.get("START"));
-            status.setUptime(kv.get("UPTIME"));
-            String rss = kv.get("RSS");
-            if (ShellUtil.isNotBlank(rss)) {
-                try {
-                    status.setMemory(readableSize(Long.parseLong(rss.trim()) * 1024L));
-                } catch (NumberFormatException ignored) {
-                    status.setMemory(rss);
-                }
+        return status;
+    }
+
+    /** 在已建立的连接上执行探测脚本，填充 PID / 启动时间 / 运行时长 / 内存 / jar 信息 */
+    private void fillRunningStatus(AppStatus status, DeployTarget target, ServerConfig config, SshSession session) {
+        CommandResult r = exec(session, config, statusScript(target));
+        Map<String, String> kv = parseKv(r.getOutput());
+        String pid = kv.get("PID");
+        status.setRunning(ShellUtil.isNotBlank(pid));
+        status.setPid(pid);
+        status.setPids(kv.get("PIDS"));
+        status.setStartTime(kv.get("START"));
+        status.setUptime(kv.get("UPTIME"));
+        String rss = kv.get("RSS");
+        if (ShellUtil.isNotBlank(rss)) {
+            try {
+                status.setMemory(readableSize(Long.parseLong(rss.trim()) * 1024L));
+            } catch (NumberFormatException ignored) {
+                status.setMemory(rss);
             }
-            status.setJarInfo(kv.get("JAR"));
-            status.setMessage(status.isRunning() ? "运行中" : "未运行");
-            return status;
-        } catch (Exception e) {
-            status.setConnected(false);
-            status.setRunning(false);
-            status.setMessage("连接失败: " + e.getMessage());
-            return status;
-        } finally {
-            closeQuietly(session);
         }
+        status.setJarInfo(kv.get("JAR"));
+        status.setMessage(status.isRunning() ? "运行中" : "未运行");
     }
 
     /**
