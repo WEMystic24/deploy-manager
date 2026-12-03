@@ -228,6 +228,30 @@
 
   // ------------------------------------------------------------ 服务器列表
 
+  // 记住上次选中的服务器 / 发布配置：刷新页面后回到原处，而不是跳回默认的第一台
+  var LAST_SERVER_KEY = 'lastServerId';
+  var LAST_TARGET_KEY = 'lastTargetId';
+
+  /** 读取上次记住的 id（不存在返回空串） */
+  function rememberedId(key) {
+    try {
+      return localStorage.getItem(key) || '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /** 记住 id（隐私模式等写不进去时忽略） */
+  function rememberId(key, id) {
+    try {
+      if (id) {
+        localStorage.setItem(key, id);
+      } else {
+        localStorage.removeItem(key);
+      }
+    } catch (e) { /* ignore */ }
+  }
+
   function loadServers(keepSelect) {
     return Promise.all([getJson('/api/servers'), getJson('/api/server-groups')]).then(function (res) {
       servers = res[0] || [];
@@ -245,9 +269,19 @@
       }
     }
       if (!current && servers.length > 0) {
-        // 默认选中「左侧树里第一个文件夹的第一台服务器」：
-        // 接口返回顺序与按文件夹分组后的显示顺序不同，不能直接用 servers[0]
-        select(firstServerIdInTree() || servers[0].id, true);
+        // 优先回到上次选中的服务器（刷新页面后停留在原处）；它已被删除时再退回默认的第一台
+        var remembered = rememberedId(LAST_SERVER_KEY);
+        var rememberedSrv = remembered && servers.filter(function (s) {
+          return s.id === remembered;
+        })[0];
+        if (rememberedSrv) {
+          // 展开它所在的文件夹，避免“选中了但看不见”
+          select(rememberedSrv.id, false);
+        } else {
+          // 默认选中「左侧树里第一个文件夹的第一台服务器」：
+          // 接口返回顺序与按文件夹分组后的显示顺序不同，不能直接用 servers[0]
+          select(firstServerIdInTree() || servers[0].id, true);
+        }
       }
       if (servers.length === 0) {
         current = null;
@@ -635,6 +669,8 @@
           victims.forEach(function (s) { delete serverDeployState[s.id]; });
           current = null;
           currentTarget = null;
+          rememberId(LAST_SERVER_KEY, '');
+          rememberId(LAST_TARGET_KEY, '');
         }
         toast('已删除文件夹「' + name + '」' + (cnt > 0 ? '及 ' + cnt + ' 台服务器' : ''), 'ok');
         // 当前服务器被删掉时自动选中下一台；否则只刷新列表与本服务器数据
@@ -652,6 +688,8 @@
     current = servers.filter(function (s) {
       return s.id === id;
     })[0] || null;
+    // 记住当前服务器，刷新页面后回到这里
+    rememberId(LAST_SERVER_KEY, current ? current.id : '');
     if (current && !keepCollapsed) {
       var curGroup = current.group && current.group.trim() ? current.group.trim() : '未分组';
       if (!expandedFolders[curGroup]) {
@@ -724,7 +762,15 @@
         var found = targets.filter(function (t) { return t.id === currentTarget.id; })[0];
         currentTarget = found || targets[0] || null;
       } else {
-        currentTarget = targets[0] || null;
+        // 没指定要保留的目标时，优先回到上次选中的那个（同一台服务器内），否则取第一个
+        var remembered = rememberedId(LAST_TARGET_KEY);
+        var rememberedTarget = remembered && targets.filter(function (t) {
+          return t.id === remembered;
+        })[0];
+        currentTarget = rememberedTarget || targets[0] || null;
+      }
+      if (currentTarget) {
+        rememberId(LAST_TARGET_KEY, currentTarget.id);
       }
       renderTargets();
       renderPanel();
@@ -3385,6 +3431,9 @@
         current = null;
         targets = [];
         currentTarget = null;
+        // 删掉的是上次记住的服务器，清掉记忆，刷新后回到默认第一台
+        rememberId(LAST_SERVER_KEY, '');
+        rememberId(LAST_TARGET_KEY, '');
       }
       return loadServers(false);
     }).catch(function (e) {
