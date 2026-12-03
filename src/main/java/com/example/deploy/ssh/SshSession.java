@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -110,8 +111,11 @@ public class SshSession implements Closeable {
      */
     public CommandResult exec(String command) {
         CommandResult result = doExec(wrapLogin(command));
-        // 远端没有 bash 时退化为直接执行
-        if (result.getExitCode() == 127 && result.getOutput().contains("bash")) {
+        // 远端没有 bash 时退化为直接执行。
+        // 判定必须只看「找不到 bash 本身」：任何 "bash: ll: command not found" 同样是
+        // 退出码 127 且输出里含 "bash"，只看这两条会把普通命令不存在误判成「没有 bash」，
+        // 于是同一条命令被重复执行一遍，还写一条误导性的日志。
+        if (result.getExitCode() == 127 && BASH_MISSING.matcher(result.getOutput()).find()) {
             log.warn("远端不支持 bash -l，改为直接执行命令");
             result = doExec(command);
         }
@@ -457,6 +461,15 @@ public class SshSession implements Closeable {
     private String wrapLogin(String command) {
         return "bash -l -c " + ShellUtil.quote(command);
     }
+
+    /**
+     * 「找不到 bash 本身」的特征输出，例如：
+     * <pre>bash: bash: command not found</pre>
+     * <pre>sh: bash: command not found</pre>
+     * 注意不能匹配 {@code bash: ll: command not found}（那是命令不存在，不是没有 bash）。
+     */
+    private static final Pattern BASH_MISSING = Pattern.compile(
+            "(^|\\s)bash:\\s+(bash:\\s+)?(command not found|not found)");
 
     private CommandResult doExec(String command) {
         CommandResult result = doExecOnce(command);

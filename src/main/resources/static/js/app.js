@@ -747,8 +747,12 @@
     $('svrName').textContent = current.name;
     var curDesc = '';
     if (currentTarget) {
-      curDesc = ' &nbsp;|&nbsp; 当前发布：' + escapeHtml(currentTarget.name
-        + ' (' + (currentTarget.remoteDir || '未设目录') + '/' + (currentTarget.jarName || '未设 jar') + ')');
+      var ct = currentTarget;
+      // 前端配置没有 jar，路径显示「发布目录/部署子目录」
+      var ctPath = ct.type === 'frontend'
+        ? (ct.remoteDir || '未设目录') + (feFolder(ct) ? '/' + feFolder(ct) : '')
+        : (ct.remoteDir || '未设目录') + '/' + (ct.jarName || '未设 jar');
+      curDesc = ' &nbsp;|&nbsp; 当前发布：' + escapeHtml(ct.name + ' (' + ctPath + ')');
     }
     $('svrMeta').innerHTML = escapeHtml(current.username + '@' + current.host + ':' + (current.port || 22))
       + (current.dynamicCodeEnabled ? ' &nbsp;|&nbsp; <span class="tag warn">动态码</span>' : '')
@@ -807,17 +811,25 @@
       var byId = {};
       (list || []).forEach(function (t) { byId[t.id] = t; });
       targets.forEach(function (t) {
-        if (byId[t.id]) {
-          t.lastDeployTime = byId[t.id].lastDeployTime;
-        }
+        var fresh = byId[t.id];
+        if (!fresh) { return; }
+        t.lastDeployTime = fresh.lastDeployTime;
+        // 手动上传压缩包后后端会自动记录「部署子目录」，这里同步过来，卡片摘要随之更新
+        t.frontendFolder = fresh.frontendFolder;
       });
       Array.prototype.forEach.call(document.querySelectorAll('#targetList .target-card'), function (card) {
         var id = card.getAttribute('data-tid');
         var sub = card.querySelector('.target-sub');
         var t = targets.filter(function (x) { return x.id === id; })[0];
-        if (!t || !sub) { return; }
-        sub.innerHTML = '最近发布：'
-          + (t.lastDeployTime ? '<b>' + escapeHtml(t.lastDeployTime) + '</b>' : '从未发布');
+        if (!t) { return; }
+        var metaEl = card.querySelector('.target-meta');
+        if (metaEl) {
+          metaEl.textContent = targetMetaText(t);
+        }
+        if (sub) {
+          sub.innerHTML = '最近发布：'
+            + (t.lastDeployTime ? '<b>' + escapeHtml(t.lastDeployTime) + '</b>' : '从未发布');
+        }
       });
     }).catch(function () { /* 只是展示信息，失败静默 */ });
   }
@@ -894,6 +906,25 @@
   }
 
   /** 状态点定时刷新已取消：只在进入页面 / 切换服务器、以及每次操作（部署 / 启停 / 重启 / 回滚）结束后查询 */
+  /** 卡片上的配置摘要（发布目录 / jar / 本机路径等），渲染与刷新共用 */
+  function targetMetaText(t) {
+    if (!t) { return ''; }
+    if (t.type === 'frontend') {
+      return '前端 · ' + (t.remoteDir || '未设置目录')
+        + (feFolder(t) ? '/' + feFolder(t) : '')
+        + (t.zip ? ' · 压缩zip' : '')
+        + (t.frontendPath ? ' · 本机: ' + t.frontendPath : ' · 手动上传 zip');
+    }
+    if (isCustomBackend(t)) {
+      var cj = (t.jarNames && t.jarNames.length) ? t.jarNames : (t.jarName ? [t.jarName] : []);
+      return '自定义 · ' + (t.remoteDir || '未设置目录')
+        + ' · ' + (cj.length ? (cj.length + ' 个 jar：' + cj.join(', ')) : '未设置 jar')
+        + (t.confDir ? ' · conf: ' + t.confDir : '');
+    }
+    return (t.remoteDir || '未设置目录') + '/' + (t.jarName || '未设置 jar')
+      + (t.confDir ? ' · conf: ' + t.confDir : '');
+  }
+
   /** 渲染发布配置卡片列表：每个发布配置独立操作（上传 / 本机路径 / 启停 / 回滚 / 编辑 / 删除） */
   function renderTargets() {
     var box = $('targetList');
@@ -904,22 +935,11 @@
       var card = document.createElement('div');
       card.className = 'target-card' + (currentTarget && currentTarget.id === t.id ? ' active' : '');
       card.setAttribute('data-tid', t.id);
-      var meta;
-      if (isFe) {
-        meta = '前端 · ' + (t.remoteDir || '未设置目录')
-          + (feFolder(t) ? '/' + feFolder(t) : '')
-          + (t.zip ? ' · 压缩zip' : '') + ' · 本机: ' + (t.frontendPath || '未设置');
-      } else if (isCustomBackend(t)) {
-        var cj = (t.jarNames && t.jarNames.length) ? t.jarNames : (t.jarName ? [t.jarName] : []);
-        meta = '自定义 · ' + (t.remoteDir || '未设置目录')
-          + ' · ' + (cj.length ? (cj.length + ' 个 jar：' + cj.join(', ')) : '未设置 jar')
-          + (t.confDir ? ' · conf: ' + t.confDir : '');
-      } else {
-        meta = (t.remoteDir || '未设置目录') + '/' + (t.jarName || '未设置 jar')
-          + (t.confDir ? ' · conf: ' + t.confDir : '');
-      }
+      var meta = targetMetaText(t);
       var btns = '<button class="primary" data-act="onedeploy" title="'
-        + (isFe ? '按本机发布路径直接发布（上传并执行发布后命令）'
+        + (isFe ? (t.frontendPath
+                    ? '按本机发布路径直接发布（上传并执行发布后命令）'
+                    : '该配置没填本机发布路径：点此选择 zip / 7z 压缩包上传并解压')
                 : (isCustomBackend(t)
                     ? '选择本地 jar 包（可多选）后发布：一次上传全部 jar，再统一 停止→启动'
                     : '按该配置的目录/jar/启动参数直接发布：已配置本机路径则自动发布，否则选择本地 jar 后自动 上传→备份→停止→启动'))
@@ -927,7 +947,7 @@
       if (isFe) {
         // 前端类型：支持选择本地文件（zip / 单文件）上传发布，也支持手动备份 / 查看历史版本并回滚（无 jar 进程启停）
         btns += '<button data-act="upload" title="选择本地文件（zip / 单文件）上传并发布到该配置">上传发布</button>'
-          + '<button data-act="backup" title="把当前发布目录打包备份（配置了备份目录就存到那里，否则存到 发布目录/backup）">备份</button>'
+          + '<button data-act="backup" title="把当前发布目录打包备份（配置了备份目录就存到那里，否则就地存到发布目录）">备份</button>'
           + '<button data-act="rollback" title="查看历史版本并回滚">回滚</button>';
       } else {
         // 后端 jar 应用才有启停 / 回滚（jar 进程管理）
@@ -1113,8 +1133,16 @@
     renderPanel();
     if (act === 'onedeploy') {
       if (isFe) {
-        // 前端类型：直接用配置中的本机发布路径发布
-        frontendDeploy(t, null);
+        // 前端类型：填了本机发布路径就直接发布；没填则让用户选一个 zip / 7z 上传并解压
+        if (!t.frontendPath) {
+          toast('该配置没有本机发布路径，请选择要上传的 zip / 7z 压缩包', 'ok');
+          var zf0 = $('feUploadFile');
+          zf0.value = '';
+          zf0.multiple = false;
+          zf0.click();
+        } else {
+          frontendDeploy(t, null);
+        }
       } else if (isCustomBackend(t)) {
         // 自定义部署：不走本机路径发布，直接选择（可多选）jar 包统一上传更新
         fallbackFilePicker(t);
@@ -1226,7 +1254,7 @@
 
   var TARGET_FIELDS = ['id', 'serverId', 'name', 'remoteDir', 'confDir', 'jarName', 'javaCmd', 'primaryJar',
     'jvmOpts', 'appArgs', 'infoLogFile', 'errorLogFile', 'backupDir', 'preStartCmd', 'postStartCmd', 'localPath',
-    'type', 'frontendPath', 'frontendPostCmd', 'zip', 'deployMode', 'startCommand'];
+    'type', 'frontendPath', 'frontendFolder', 'frontendPostCmd', 'zip', 'deployMode', 'startCommand'];
 
   /** 弹窗内「自定义部署」的 jar 包列表（多个 jar 统一上传更新） */
   var jarChips = [];
@@ -1306,9 +1334,22 @@
     return seg;
   }
 
-  /** 前端类型派生文件夹名（供展示用） */
+  /**
+   * 前端类型部署子目录名（供展示用）：优先本机发布路径末级目录名，
+   * 没有本机发布路径时用「部署子目录」（手动上传压缩包后自动记录），与后端 deployFolderName() 一致。
+   */
   function feFolder(t) {
-    return t && t.frontendPath ? pathFolderName(t.frontendPath) : '';
+    if (!t) { return ''; }
+    if (t.frontendPath) { return pathFolderName(t.frontendPath); }
+    return t.frontendFolder ? String(t.frontendFolder).trim() : '';
+  }
+
+  /** 弹窗里当前的部署子目录名：手填的「部署子目录」优先，否则由本机发布路径推导 */
+  function feFolderInput() {
+    var f = $('t-frontendFolder');
+    var v = f ? f.value.trim() : '';
+    if (v) { return v; }
+    return pathFolderName($('t-frontendPath') ? $('t-frontendPath').value : '');
   }
 
   /**
@@ -1338,7 +1379,7 @@
     var pc = $('t-frontendPostCmd');
     if (!pc) { return; }
     if (zip) {
-      var folder = pathFolderName($('t-frontendPath') ? $('t-frontendPath').value : '');
+      var folder = feFolderInput();
       if (isAutoUnzipCmd(pc.value)) {
         pc.value = defaultUnzipCmd($('t-remoteDir') ? $('t-remoteDir').value : '', folder);
       }
@@ -1591,7 +1632,7 @@
         }
         var f = fz && fz.files && fz.files[0];
         if (!f) {
-          toast('请先选择 zip 压缩包', 'err');
+          toast('请先选择 zip / 7z 压缩包', 'err');
           return;
         }
         busy(fzBtn, true);
@@ -1607,8 +1648,19 @@
         var t0 = 'backend';
         for (var i = 0; i < ty.length; i++) { if (ty[i].checked) { t0 = ty[i].value; break; } }
         if (t0 === 'frontend' && zc && zc.checked && isAutoUnzipCmd($('t-frontendPostCmd').value)) {
-          var fld = pathFolderName(fp.value);
+          var fld = feFolderInput();
           $('t-frontendPostCmd').value = defaultUnzipCmd($('t-remoteDir') ? $('t-remoteDir').value : '', fld);
+        }
+      };
+    }
+    // 部署子目录变化时，同步默认解压命令里的 zip 文件名
+    var ff = $('t-frontendFolder');
+    if (ff) {
+      ff.oninput = function () {
+        var zc2 = $('t-zip');
+        if (zc2 && zc2.checked && isAutoUnzipCmd($('t-frontendPostCmd').value)) {
+          $('t-frontendPostCmd').value = defaultUnzipCmd(
+            $('t-remoteDir') ? $('t-remoteDir').value : '', feFolderInput());
         }
       };
     }
@@ -1629,7 +1681,7 @@
         var ty = 'backend';
         for (var i = 0; i < tr.length; i++) { if (tr[i].checked) { ty = tr[i].value; break; } }
         if (ty === 'frontend' && zc && zc.checked && isAutoUnzipCmd($('t-frontendPostCmd').value)) {
-          var fld = pathFolderName($('t-frontendPath') ? $('t-frontendPath').value : '');
+          var fld = feFolderInput();
           $('t-frontendPostCmd').value = defaultUnzipCmd(rd.value, fld);
         }
         previewStartCmd();
@@ -2459,17 +2511,19 @@
   }
 
   /**
-   * 前端：手动上传 zip 压缩包并自动解压。
-   * 服务端走完整的前端发布流程（备份 →（清空）→ 上传 zip → 解压 → 删除 zip），
+   * 前端：手动上传压缩包（zip / 7z）并自动解压。
+   * 服务端走完整的前端发布流程（备份 →（清空）→ 上传压缩包 → 解压 → 删除），
    * 这里只负责上传文件、显示上传进度，然后订阅任务进度。
+   * 注意：Windows 文件对话框在只允许 .zip 时会把手选的 dist.7z 自动改名成 dist.7z.zip，
+   * 所以这里只做粗筛，真实格式由服务端按文件头识别。
    */
   function uploadFrontendZip(targetId, file) {
     if (!file) {
-      toast('请先选择 zip 压缩包', 'err');
+      toast('请先选择压缩包', 'err');
       return;
     }
-    if (!/\.zip$/i.test(file.name)) {
-      toast('只支持 .zip 压缩包：' + file.name, 'err');
+    if (!/\.(zip|7z)$/i.test(file.name)) {
+      toast('只支持 .zip / .7z 压缩包：' + file.name, 'err');
       return;
     }
     var fd = new FormData();
@@ -3385,7 +3439,7 @@
     getJson('/api/apps/' + currentTarget.id + '/backups').then(function (list) {
       var body = $('backupBody');
       if (!list || list.length === 0) {
-        body.innerHTML = '<tr><td colspan="4" style="color:var(--text-sub)">暂无历史备份（首次发布后才会产生）</td></tr>';
+        body.innerHTML = '<tr><td colspan="4" style="color:var(--text-sub)">暂无历史备份（每次发布前自动生成；服务器上已有备份时点「刷新备份列表」）</td></tr>';
         return;
       }
       body.innerHTML = list.map(function (b) {
@@ -3563,20 +3617,26 @@
     body.dynamicCodeEnabled = $('f-dynamicCodeEnabled').checked;
     var gsel = $('f-group');
     body.group = gsel ? gsel.value : '';
+    var isNew = !body.id;
     busy(btn, true);
     postJson('/api/servers', body).then(function (saved) {
-      toast('保存成功', 'ok');
       closeModal();
       current = saved;
       return loadServers(true);
     }).then(function () {
       if (current) {
-        // 重新加载发布配置（新服务器会自动带一个默认发布配置）
+        // 重新加载发布配置（新建服务器不再自动创建发布配置，列表可能为空）
         return loadTargets(current.id, true);
       }
     }).then(function () {
       if (current && currentTarget) {
         refreshStatus();
+        toast(isNew ? '服务器已保存' : '保存成功', 'ok');
+      } else {
+        // 没有发布配置时清掉上一台服务器的状态卡片，避免看到别人的状态
+        $('statusCards').innerHTML = '<div class="stat"><div class="k">状态</div>'
+          + '<div class="v"><span class="tag stop">未配置发布目标</span></div></div>';
+        toast(isNew ? '服务器已保存，请点「+ 新增发布配置」创建发布目标' : '保存成功', 'ok');
       }
       // 提权配置可能刚改过（填了 su 密码 / 勾选默认提权），终端身份下拉随之刷新
       syncCmdIdentity();

@@ -346,8 +346,13 @@ public class DeployTargetStore {
         }
         String type = ShellUtil.isNotBlank(t.getType()) ? t.getType().trim() : "backend";
         if ("frontend".equals(type)) {
-            if (ShellUtil.isBlank(t.getFrontendPath())) {
-                throw new IllegalArgumentException("前端配置的本机发布路径不能为空");
+            // 本机发布路径可以留空（改用手动上传压缩包），填了才校验；
+            // 部署子目录名只允许单级目录名，避免出现 ../ 之类的路径穿越
+            if (ShellUtil.isNotBlank(t.getFrontendFolder())) {
+                String f = t.getFrontendFolder().trim();
+                if (f.contains("..") || f.indexOf('/') >= 0 || f.indexOf('\\') >= 0) {
+                    throw new IllegalArgumentException("部署子目录名不能包含路径分隔符或 ..，例如 web");
+                }
             }
         }
         // 后端类型不在此强制 jar 名称必填：允许先保存占位配置（如新增服务器时自动创建的默认发布配置），

@@ -13,6 +13,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.springframework.web.bind.annotation.GetMapping;
@@ -66,6 +67,10 @@ public class CommandController {
             "(?i)(password:|password for|no tty present|terminal is required|must be run from a terminal"
                     + "|not a terminal|askpass|密码[：:]|需要密码|认证失败|鉴定故障|authentication failure)");
 
+    /** 命令不存在：bash: ll: command not found / sh: foo: not found（组 1 为缺失的命令名） */
+    private static final Pattern CMD_NOT_FOUND = Pattern.compile(
+            "(?m)(?:^|\\s)[-\\w./]*sh:\\s*([\\w.@+/-]+):\\s*(?:command not found|not found)");
+
     /** 每台服务器（serverId）的终端当前目录，内存态，服务重启后回到登录默认目录 */
     private final ConcurrentMap<String, String> cwdCache = new ConcurrentHashMap<String, String>();
 
@@ -113,13 +118,16 @@ public class CommandController {
             return R.ok(r);
         }
         try (SshSession s = sshService.open(cfg)) {
-            CommandResult r = isCdCommand(cmd)
-                    ? execCd(s, cfg, id, cmd, useSu)
-                    : execAtCwd(s, cfg, id, cmd, useSu);
+            // 网页终端是非交互 shell，远端的 alias 不会被展开；ll / la 这类常用别名按内置表展开
+            String run = expandBuiltinAlias(cmd);
+            CommandResult r = isCdCommand(run)
+                    ? execCd(s, cfg, id, run, useSu)
+                    : execAtCwd(s, cfg, id, run, useSu);
             truncate(r);
             addTtyHint(r);
+            addNotFoundHint(r);
             operationLogService.record(cfg, "EXEC", r.isSuccess(), System.currentTimeMillis() - begin,
-                    ShellUtil.abbreviate(cmd, 200));
+                    ShellUtil.abbreviate(run, 200));
             return R.ok(r);
         } catch (Exception e) {
             operationLogService.record(cfg, "EXEC", false, System.currentTimeMillis() - begin, e.getMessage());
@@ -187,6 +195,75 @@ public class CommandController {
                     + "需要 root 请在服务器配置里开启 su 提权，或使用免密 sudo -n。";
             r.setStderr((r.getStderr() == null ? "" : r.getStderr()) + tip);
         }
+    }
+
+    /**
+     * 命令不存在（127）时补一句原因：网页终端用 {@code bash -c} 非交互执行，
+     * 不会展开 shell 别名，所以 ll / la 这类 alias 用不了，给出等价命令。
+     */
+    private void addNotFoundHint(CommandResult r) {
+        if (r == null || r.getExitCode() != 127) {
+            return;
+        }
+        String out = (r.getStdout() == null ? "" : r.getStdout())
+                + " " + (r.getStderr() == null ? "" : r.getStderr());
+        Matcher m = CMD_NOT_FOUND.matcher(out);
+        if (!m.find()) {
+            return;
+        }
+        String name = m.group(1);
+        StringBuilder tip = new StringBuilder("\n[提示] 「").append(name)
+                .append("」不是可执行程序：网页终端以非交互方式执行命令，不加载 shell 别名（alias）。");
+        String eq = aliasEquivalent(name);
+        if (eq != null) {
+            tip.append("「").append(name).append("」等价于 ").append(eq).append("。");
+        }
+        r.setStderr((r.getStderr() == null ? "" : r.getStderr()) + tip);
+    }
+
+    /** 常见 ls 别名 → 等价命令，仅用于命令不存在时的提示文案 */
+    private String aliasEquivalent(String name) {
+        if ("ll".equals(name)) {
+            return "ls -l（Ubuntu 上是 ls -alF）";
+        }
+        if ("la".equals(name)) {
+            return "ls -a";
+        }
+        if ("l".equals(name)) {
+            return "ls -CF";
+        }
+        if ("l.".equals(name)) {
+            return "ls -d .*";
+        }
+        return null;
+    }
+
+    /**
+     * 网页终端的内置别名表：网页终端用 {@code bash -c} 非交互执行，远端 profile 里定义的
+     * alias（ll、la 等）不会生效，这里把最常用的几个只读别名直接展开成等价命令，
+     * 让习惯用法可以直接用。只映射这几个安全的只读命令，不做通用别名解析。
+     */
+    private static final Map<String, String> BUILTIN_ALIASES = new LinkedHashMap<String, String>();
+
+    static {
+        BUILTIN_ALIASES.put("ll", "ls -l");
+        BUILTIN_ALIASES.put("la", "ls -a");
+        BUILTIN_ALIASES.put("l", "ls -CF");
+        BUILTIN_ALIASES.put("l.", "ls -d .*");
+    }
+
+    /** 把命令的第一个词按内置别名表展开，如 {@code ll -h} → {@code ls -l -h} */
+    private String expandBuiltinAlias(String cmd) {
+        if (cmd == null || cmd.isEmpty()) {
+            return cmd;
+        }
+        int i = 0;
+        while (i < cmd.length() && !Character.isWhitespace(cmd.charAt(i))) {
+            i++;
+        }
+        String first = cmd.substring(0, i);
+        String mapped = BUILTIN_ALIASES.get(first);
+        return mapped == null ? cmd : mapped + cmd.substring(i);
     }
 
     /** 重置该服务器的终端当前目录（回到登录默认目录） */
@@ -382,7 +459,19 @@ public class CommandController {
             return out;
         }
         List<String> candidates = new ArrayList<String>();
-        parseCompCommands(r.getOutput(), candidates);
+        // 内置别名（ll / la 等）不是真实可执行文件，compgen -c 里没有，这里补在最前面
+        for (String alias : BUILTIN_ALIASES.keySet()) {
+            if (alias.startsWith(prefix)) {
+                candidates.add(alias);
+            }
+        }
+        List<String> cmds = new ArrayList<String>();
+        parseCompCommands(r.getOutput(), cmds);
+        for (String c : cmds) {
+            if (!candidates.contains(c)) {
+                candidates.add(c);
+            }
+        }
         out.setCandidates(candidates);
         return out;
     }

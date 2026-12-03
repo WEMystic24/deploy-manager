@@ -69,7 +69,7 @@ public class DeployTarget {
     /** pid 文件，留空则为 {remoteDir}/{jarName}.pid */
     private String pidFile;
 
-    /** 备份目录，留空则为 {remoteDir}/backup */
+    /** 备份目录，留空则就地备份到 remoteDir（前端为 发布目录/dist.时间戳.tar.gz，后端为 jar 名.时间戳） */
     private String backupDir;
 
     /** 启动前执行的自定义命令，可为空 */
@@ -90,13 +90,15 @@ public class DeployTarget {
      */
     private String type = "backend";
 
-    /** 前端类型：本机发布路径（本地静态资源目录或打包产物路径） */
+    /** 前端类型：本机发布路径（本地静态资源目录或打包产物路径）；可留空，改用手动上传 zip */
     private String frontendPath;
 
     /**
-     * 前端类型：服务器上的部署子文件夹名由「本机发布路径 frontendPath」的末级目录名自动推导
-     * （如 frontendPath=/opt/build/web 则部署到 remoteDir/web），不再需要手填 folderName 字段。
+     * 前端类型：服务器上的部署子目录名（发布目录/该名字）。
+     * 优先取「本机发布路径」末级目录名；本机发布路径为空（改用手动上传压缩包）时用本字段，
+     * 首次上传压缩包会按压缩包文件名自动填好并保存，后续备份 / 清空 / 回滚都用同一个目录。
      */
+    private String frontendFolder;
 
 
     /** 前端类型：发布后执行的命令（如复制到 nginx 目录、构建等） */
@@ -348,16 +350,16 @@ public class DeployTarget {
      * 备份目录（实际使用的位置）：
      * <ul>
      *   <li>填写了 backupDir：用它（目录不存在/不可写时由脚本回退到发布目录）；</li>
-     *   <li>后端未填写：jar 包目录本身（备份与原 jar 同目录、文件名加时间戳后缀）；</li>
-     *   <li>前端未填写：{@code 发布目录/backup}（避免备份包落在站点根目录被外部下载）。</li>
+     *   <li>未填写：就地备份在发布目录 / jar 包目录本身（文件名加时间戳后缀），
+     *       前端即 {@code 发布目录/dist.<时间戳>.tar.gz}，与 dist 同级，不再自动建 backup 子目录。</li>
      * </ul>
+     * 历史上前端默认放在 {@code 发布目录/backup}，该位置仍作为候选目录保留，老备份照常可列出 / 回滚。
      */
     public String effectiveBackupDir() {
         if (isNotBlank(backupDir)) {
             return trimSlash(backupDir);
         }
-        String root = trimSlash(remoteDir);
-        return "frontend".equals(type) ? root + "/backup" : root;
+        return trimSlash(remoteDir);
     }
 
     /** 是否显式配置了备份目录（决定 jar / conf 备份是集中存放还是各自就地备份） */
@@ -386,20 +388,38 @@ public class DeployTarget {
     }
 
     /**
-     * 根据「本机发布路径」推导服务器部署子文件夹名：取路径末级目录名（如 /opt/build/web → web）。
-     * 若路径为空或末级为根，返回 null。
+     * 服务器部署子目录名：优先取「本机发布路径」末级目录名（如 /opt/build/web → web）；
+     * 本机发布路径为空时用显式配置的 {@link #frontendFolder}（手动上传压缩包场景）。
+     * 都为空时返回 null，表示没有子目录。
      */
     public String deployFolderName() {
-        if (isBlank(frontendPath)) {
+        if (isNotBlank(frontendPath)) {
+            String p = frontendPath.trim();
+            while (p.endsWith("/") || p.endsWith("\\")) {
+                p = p.substring(0, p.length() - 1);
+            }
+            int k = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+            String seg = k >= 0 ? p.substring(k + 1) : p;
+            if (!seg.isEmpty()) {
+                return seg;
+            }
+        }
+        return safeFolderSegment(frontendFolder);
+    }
+
+    /** 部署子目录名合法性：只允许单级目录名，含路径分隔符或 ".." 时视为无效 */
+    private static String safeFolderSegment(String name) {
+        if (isBlank(name)) {
             return null;
         }
-        String p = frontendPath.trim();
-        while (p.endsWith("/") || p.endsWith("\\")) {
-            p = p.substring(0, p.length() - 1);
+        String f = name.trim();
+        while (f.endsWith("/") || f.endsWith("\\")) {
+            f = f.substring(0, f.length() - 1);
         }
-        int k = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
-        String seg = k >= 0 ? p.substring(k + 1) : p;
-        return seg.isEmpty() ? null : seg;
+        if (f.isEmpty() || f.contains("..") || f.indexOf('/') >= 0 || f.indexOf('\\') >= 0) {
+            return null;
+        }
+        return f;
     }
 
     public DeployTarget copy() {
@@ -425,6 +445,7 @@ public class DeployTarget {
         t.restartLocal = this.restartLocal;
         t.type = this.type;
         t.frontendPath = this.frontendPath;
+        t.frontendFolder = this.frontendFolder;
         t.frontendPostCmd = this.frontendPostCmd;
         t.zip = this.zip;
         t.clearBeforeDeploy = this.clearBeforeDeploy;
@@ -639,6 +660,14 @@ public class DeployTarget {
 
     public void setFrontendPath(String frontendPath) {
         this.frontendPath = frontendPath;
+    }
+
+    public String getFrontendFolder() {
+        return frontendFolder;
+    }
+
+    public void setFrontendFolder(String frontendFolder) {
+        this.frontendFolder = frontendFolder;
     }
 
     public String getFrontendPostCmd() {

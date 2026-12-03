@@ -76,7 +76,10 @@ public class ServerController {
         return R.ok(deployService.serverMemory(id));
     }
 
-    /** 新增或修改（带 id 为修改；修改时密码留空表示不变）。新增时自动创建默认发布配置 */
+    /**
+     * 新增或修改（带 id 为修改；修改时密码留空表示不变）。
+     * 新增时<b>不</b>自动创建发布配置：发布配置由用户在页面上按需新增。
+     */
     @PostMapping
     public R<ServerConfig> save(@RequestBody ServerConfig config) {
         boolean isUpdate = config.getId() != null && store.getSafe(config.getId()) != null;
@@ -92,15 +95,8 @@ public class ServerController {
             if (saved.getGroup() != null && !saved.getGroup().trim().isEmpty()) {
                 groupStore.addIfAbsent(saved.getGroup().trim());
             }
-            if (!isUpdate) {
-                // 新服务器自动带一个默认发布配置，保证发布入口可用（字段可在页面补充）
-                DeployTarget t = targetStore.ensureDefault(saved.getId(), saved.getName());
-                operationLogService.record(saved, action, true, System.currentTimeMillis() - begin,
-                        config.getHost() + ":" + config.effectivePort() + "（含默认发布配置「" + t.getName() + "」）");
-            } else {
-                operationLogService.record(saved, action, true, System.currentTimeMillis() - begin,
-                        config.getHost() + ":" + config.effectivePort());
-            }
+            operationLogService.record(saved, action, true, System.currentTimeMillis() - begin,
+                    config.getHost() + ":" + config.effectivePort());
             return R.ok(saved);
         } catch (Exception e) {
             operationLogService.record(config, action, false, System.currentTimeMillis() - begin, e.getMessage());
@@ -425,13 +421,8 @@ public class ServerController {
             Map<String, Object> targetRes = targetStore.importTargets(targetsToImport, idMapping, errors);
             int targetCount = targetRes.get("imported") instanceof Integer ? (Integer) targetRes.get("imported") : 0;
 
-            // 4) 没有任何发布配置的服务器兜底创建默认发布配置，保证发布入口可用
-            for (String id : finalIds) {
-                if (id != null) {
-                    ServerConfig s = store.getSafe(id);
-                    targetStore.ensureDefault(id, s == null ? null : s.getName());
-                }
-            }
+            // 4) 导入的服务器不再兜底创建默认发布配置：导入文件里有几条就还原几条，
+            //    没有发布配置的服务器由用户在页面上按需新增
 
             res.put("targets", targetCount);
             res.put("errors", errors);

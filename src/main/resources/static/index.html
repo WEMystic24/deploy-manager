@@ -393,7 +393,7 @@
             <input type="radio" name="t-type" value="frontend">
             <span class="radio-card-in">
               <span class="radio-card-name">前端</span>
-              <span class="radio-card-desc">静态资源：本机发布路径与发布后命令</span>
+              <span class="radio-card-desc">静态资源：本机目录发布或手动上传 zip</span>
             </span>
           </label>
         </div>
@@ -437,10 +437,10 @@
       <div class="field full">
         <label>备份目录</label>
         <div class="row">
-          <input type="text" class="grow" id="t-backupDir" placeholder="留空：后端在 jar 包目录 / conf 目录就地备份">
+          <input type="text" class="grow" id="t-backupDir" placeholder="留空：就地备份（后端 jar 包目录 / 前端发布目录）">
           <button type="button" class="pick-path" data-field="backupDir" data-mode="dir" title="在 SFTP 浏览中选择远程目录">浏览</button>
         </div>
-        <div class="hint">发布前<b>始终自动备份</b>，只保留最近若干个版本。留空时后端就地备份；填写则统一备份到这里。</div>
+        <div class="hint">发布前<b>始终自动备份</b>。留空时就地备份：后端存为「jar 名.时间戳」，前端存为「发布目录/dist.时间戳.tar.gz」（与 dist 同级）；填写则统一备份到这里。</div>
       </div>
 
       <!-- 后端专属：conf 目录与配置文件上传 -->
@@ -566,20 +566,25 @@
         <div class="tgroup full">
           <div class="tgroup-title">前端配置</div>
           <div class="field full">
-            <label>本机发布路径 *</label>
+            <label>本机发布路径</label>
             <div class="row">
-              <input type="text" class="grow" id="t-frontendPath" placeholder="如 /Users/me/project/dist 或 /opt/build/web">
+              <input type="text" class="grow" id="t-frontendPath" placeholder="如 /Users/me/project/dist 或 /opt/build/web（可留空）">
               <button type="button" id="btnBrowseFrontendPath" title="弹窗浏览选择本机目录">浏览…</button>
             </div>
-            <div class="hint">本机静态资源目录（或打包产物路径），保存发布时从此处取文件推送到目标服务器，点「浏览…」可在弹窗中选择目录</div>
+            <div class="hint"><b>选填</b>。填了就从本机这个目录（或打包产物）取文件推送；不填则改用手动上传 zip（下一栏），此时「一键发布」会提示先填路径或改用上传</div>
           </div>
           <div class="field full">
-            <label>手动上传压缩包（zip）</label>
+            <label>部署子目录</label>
+            <input type="text" id="t-frontendFolder" placeholder="如 web；留空则取本机发布路径末级目录名 / 压缩包文件名">
+            <div class="hint">静态资源最终落在「发布目录/该名字」。手动上传 <code>dist.zip</code> 时会自动记成 <code>dist</code>，之后的备份 / 清空 / 回滚都用这个目录</div>
+          </div>
+          <div class="field full">
+            <label>手动上传压缩包（zip / 7z）</label>
             <div class="row">
-              <input type="file" id="t-frontendZip" accept=".zip,application/zip" style="flex:1">
-              <button type="button" id="btnUploadFrontendZip" title="把选中的 zip 直接上传到服务器并自动解压到发布目录">上传并解压</button>
+              <input type="file" id="t-frontendZip" accept=".zip,.7z,application/zip,application/x-7z-compressed" style="flex:1">
+              <button type="button" id="btnUploadFrontendZip" title="把选中的压缩包直接上传到服务器并自动解压到发布目录">上传并解压</button>
             </div>
-            <div class="hint">不用本机目录，直接传构建产物：会先备份当前版本、按「更新方式」决定是否清空，再以「本机发布路径末级目录名」为名（如 web.zip）上传并自动解压到「发布目录/该目录名」，最后删掉压缩包。压缩包内是「一个目录 + 文件」或「直接就是文件」都能自动识别。需先点「保存」再上传。</div>
+            <div class="hint">不用本机目录，直接传构建产物：会先备份当前版本、按「更新方式」决定是否清空，再以「部署子目录」为名（未填则取压缩包文件名，如 dist.zip / dist.7z → dist）上传并自动解压到「发布目录/该名字」，最后删掉压缩包。支持 zip 与 7z（7z 需服务器安装 p7zip）；格式按文件内容识别，Windows 选择器把 dist.7z 存成 dist.7z.zip 也能正确处理。压缩包内是「一个目录 + 文件」或「直接就是文件」都能自动识别。需先点「保存」再上传。</div>
           </div>
             <div class="field full">
             <label>压缩成 zip 后上传</label>
@@ -594,10 +599,10 @@
               <label class="check"><input type="radio" name="t-deploy-mode" id="t-deploy-mode-overwrite" value="overwrite" checked> 覆盖更新</label>
               <label class="check"><input type="radio" name="t-deploy-mode" id="t-deploy-mode-clean" value="clean"> 清空后更新</label>
             </div>
-            <div class="hint">覆盖更新：同名文件被新版本覆盖，旧目录中已删除的文件会残留；清空后更新：先删除「发布目录/本机发布路径末级目录名」整个目录再重建，得到干净目录（发布路径末级为空时跳过清空）</div>
+            <div class="hint">覆盖更新：同名文件被新版本覆盖，旧目录中已删除的文件会残留；清空后更新：先删除「发布目录/部署子目录」整个目录再重建，得到干净目录（没填部署子目录时跳过清空）</div>
           </div>
           <div class="field full">
-            <div class="hint">发布前会自动把当前发布目录打包成 tar.gz 备份（无需开关）：未填备份目录时存到「发布目录/backup」，只保留最近若干个版本</div>
+            <div class="hint">发布前会自动把当前发布目录打包成 tar.gz 备份（无需开关）：未填备份目录时就在发布目录下生成「dist.时间戳.tar.gz」（与 dist 同级，不再自动建 backup 子目录）；历史备份不自动删除，可在「历史版本」页手动清理</div>
           </div>
           <div class="field full">
             <label>发布后执行命令</label>
@@ -928,6 +933,6 @@
   </div>
 </div>
 
-<script src="js/app.js?v=30"></script>
+<script src="js/app.js?v=34"></script>
 </body>
 </html>

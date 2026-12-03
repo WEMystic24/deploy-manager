@@ -56,7 +56,7 @@ public class DeployController {
         return R.ok(deployService.deployByUploadAsync(targetId, file, restart).taskId);
     }
 
-    /** 前端类型：手动上传 zip 压缩包，服务端自动解压到发布目录（备份 / 更新方式与「一键发布」一致） */
+    /** 前端类型：手动上传压缩包（zip / 7z，按内容识别），服务端自动解压到发布目录（备份 / 更新方式与「一键发布」一致） */
     @PostMapping("/deploy/{targetId}/upload-zip")
     public R<String> deployUploadZip(@PathVariable("targetId") String targetId,
                                      @RequestParam("file") MultipartFile file) {

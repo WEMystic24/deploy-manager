@@ -275,7 +275,8 @@ public class DeployService {
             throw new IllegalArgumentException("该发布配置不是前端类型，请使用后端发布流程");
         }
         if (ShellUtil.isBlank(target.getFrontendPath())) {
-            throw new IllegalArgumentException("前端配置的本机发布路径不能为空");
+            throw new IllegalArgumentException("该前端配置没有填写「本机发布路径」，无法从本机目录发布；"
+                    + "请改用「手动上传压缩包 → 上传并解压」，或先编辑配置填写本机发布路径");
         }
         File src = new File(target.getFrontendPath().trim());
         if (!src.exists()) {
@@ -283,9 +284,10 @@ public class DeployService {
         }
         ServerConfig config = resolveConfig(targetId);
         DeployTask task = createTask(config, target, "DEPLOY");
-        declareFrontendSteps(task, target, src.isFile() && src.getName().toLowerCase().endsWith(".zip"));
+        declareFrontendSteps(task, target, isArchive(src));
         final ServerConfig cfg = config;
-        executor.submit(() -> doFrontendDeploy(task, cfg, target, src));
+        final String folder = frontendFolder(target, src.getName());
+        executor.submit(() -> doFrontendDeploy(task, cfg, target, src, folder));
         return task;
     }
 
@@ -299,28 +301,38 @@ public class DeployService {
     }
 
     /**
-     * 前端类型：手动上传一个 zip 压缩包并自动解压到发布目录。
-     * <p>走完整的前端发布流程（连接 → 准备目录 → 备份 →（清空）→ 上传 zip → 解压），
+     * 前端类型：手动上传一个压缩包（zip / 7z）并自动解压到发布目录。
+     * <p>走完整的前端发布流程（连接 → 准备目录 → 备份 →（清空）→ 上传压缩包 → 解压），
      * 只是文件来源是浏览器上传的压缩包，而不是「本机发布路径」。压缩包在服务器上命名为
-     * {@code <本机发布路径末级目录名>.zip}，解压后自动删除，不依赖「发布后执行命令」。
+     * {@code <部署子目录名>.zip|.7z}，解压后自动删除，不依赖「发布后执行命令」。
+     * <p>格式按文件内容识别：Windows 文件对话框在只允许 .zip 时会把手选的 dist.7z 自动改名成
+     * dist.7z.zip，扩展名不可信。
      */
     public DeployTask deployFrontendZipAsync(String targetId, MultipartFile file) {
         if (file == null || file.isEmpty()) {
-            throw new IllegalArgumentException("请选择要上传的 zip 压缩包");
+            throw new IllegalArgumentException("请选择要上传的压缩包");
         }
         String original = file.getOriginalFilename() == null ? "" : file.getOriginalFilename();
-        if (!original.toLowerCase().endsWith(".zip")) {
-            throw new IllegalArgumentException("只支持 .zip 压缩包：" + original);
-        }
         DeployTarget target = resolveTarget(targetId);
         if (!"frontend".equals(target.getType())) {
             throw new IllegalArgumentException("该发布配置不是前端类型，请使用后端的 jar 上传");
         }
         ServerConfig config = resolveConfig(targetId);
         File local = saveUploadFile(config, target, file, original);
+        ArchiveFormat fmt = detectArchive(local);
+        if (fmt == ArchiveFormat.NONE) {
+            local.delete();
+            throw new IllegalArgumentException("不是有效的 zip / 7z 压缩包：" + original
+                    + "（请用 zip -r 或 7z a 重新打包，不要只改扩展名）");
+        }
+        // 没有「本机发布路径」时，部署子目录取压缩包文件名（dist.zip → dist、dist.7z.zip → dist），
+        // 并记到配置里，保证后续备份 / 清空 / 回滚 / 状态展示用的是同一个目录
+        String folder = frontendFolder(target, original);
         DeployTask task = createTask(config, target, "DEPLOY");
         declareFrontendSteps(task, target, true);
-        executor.submit(() -> doFrontendDeploy(task, config, target, local));
+        final ServerConfig cfg = config;
+        final DeployTarget t = rememberFrontendFolder(target, folder);
+        executor.submit(() -> doFrontendDeploy(task, cfg, t, local, folder));
         return task;
     }
 
@@ -339,11 +351,168 @@ public class DeployService {
         }
         ServerConfig config = resolveConfig(targetId);
         DeployTask task = createTask(config, target, "DEPLOY");
-        declareFrontendSteps(task, target, src.isFile() && src.getName().toLowerCase().endsWith(".zip"));
+        declareFrontendSteps(task, target, isArchive(src));
         final ServerConfig cfg = config;
         final DeployTarget t = target;
-        executor.submit(() -> doFrontendDeploy(task, cfg, t, src));
+        final String folder = frontendFolder(target, src.getName());
+        executor.submit(() -> doFrontendDeploy(task, cfg, t, src, folder));
         return task;
+    }
+
+    /**
+     * 前端部署子目录名：优先「本机发布路径」末级目录名，其次配置里的部署子目录，
+     * 都没有时取本次上传的文件名（dist.zip → dist），最后兜底 app。
+     */
+    private static String frontendFolder(DeployTarget target, String fileName) {
+        String fn = target == null ? null : target.deployFolderName();
+        if (ShellUtil.isNotBlank(fn)) {
+            // 兼容旧版本误记的值：上传 dist.7z.zip 时曾把子目录记成 dist.7z，这里纠正成 dist
+            String cleaned = stripArchiveSuffix(fn.trim());
+            return cleaned.isEmpty() ? fn.trim() : cleaned;
+        }
+        if (ShellUtil.isNotBlank(fileName)) {
+            // 去掉上传落盘时加的前缀（分片合并产物 final-xxx.zip、时间戳 xxx-xxx.zip）
+            String base = new File(fileName).getName()
+                    .replaceAll("^final-", "")
+                    .replaceAll("^\\d{14,17}-", "");
+            // 去掉压缩包后缀：dist.7z.zip（Windows 文件对话框自动补 .zip）要连 .7z 一起去掉，
+            // 否则部署子目录会变成 dist.7z，远端包名再拼后缀就成了 dist.7z.zip
+            base = stripArchiveSuffix(base);
+            base = base.replaceAll("[\\\\/:*?\"<>|\\s]", "_").trim();
+            if (!base.isEmpty() && !base.contains("..")) {
+                return base;
+            }
+        }
+        return "app";
+    }
+
+    /** 反复去掉末尾的压缩包后缀：dist.7z.zip → dist.7z → dist */
+    private static String stripArchiveSuffix(String name) {
+        String s = name == null ? "" : name;
+        String prev;
+        do {
+            prev = s;
+            s = s.replaceAll("(?i)\\.(zip|7z|tar\\.gz|tgz|tar)$", "");
+        } while (!s.equals(prev));
+        return s;
+    }
+
+    private static boolean hasArchiveSuffix(String name) {
+        return name != null && !name.equals(stripArchiveSuffix(name));
+    }
+
+    /** 前端压缩包格式：按<b>文件内容</b>识别，不信任扩展名（Windows 选择器会把 dist.7z 存成 dist.7z.zip） */
+    private enum ArchiveFormat {
+        ZIP(".zip"), SEVEN_Z(".7z"), NONE("");
+
+        final String suffix;
+
+        ArchiveFormat(String suffix) {
+            this.suffix = suffix;
+        }
+    }
+
+    private static final byte[] MAGIC_7Z = {0x37, 0x7A, (byte) 0xBC, (byte) 0xAF, 0x27, 0x1C};
+
+    /** 读文件头判断压缩包格式：zip（PK）、7z（37 7A BC AF 27 1C），其余返回 NONE */
+    private static ArchiveFormat detectArchive(File f) {
+        if (f == null || !f.isFile()) {
+            return ArchiveFormat.NONE;
+        }
+        byte[] head = new byte[6];
+        try (FileInputStream in = new FileInputStream(f)) {
+            int n = in.read(head);
+            if (n >= 4 && head[0] == 0x50 && head[1] == 0x4B
+                    && (head[2] == 0x03 || head[2] == 0x05 || head[2] == 0x07)) {
+                return ArchiveFormat.ZIP;
+            }
+            if (n >= 6) {
+                boolean sevenZ = true;
+                for (int i = 0; i < MAGIC_7Z.length; i++) {
+                    if (head[i] != MAGIC_7Z[i]) {
+                        sevenZ = false;
+                        break;
+                    }
+                }
+                if (sevenZ) {
+                    return ArchiveFormat.SEVEN_Z;
+                }
+            }
+        } catch (Exception ignored) {
+            // 读不了按未知处理
+        }
+        return ArchiveFormat.NONE;
+    }
+
+    private static boolean isArchive(File f) {
+        return detectArchive(f) != ArchiveFormat.NONE;
+    }
+
+    /** 发布后命令里「自动生成的解压模板」：cd X && unzip -o Y.zip && rm -f Y.zip（允许带 -d） */
+    private static final Pattern AUTO_UNZIP_CMD = Pattern.compile(
+            "^\\s*cd\\s+.*&&\\s*unzip\\s+-o\\s+(\\S+?)\\.zip\\s+(-d\\s+\\S+\\s+)?&&\\s*rm\\s+-f\\s+\\1\\.zip\\s*$");
+
+    private static boolean isAutoUnzipCmd(String cmd) {
+        return cmd != null && AUTO_UNZIP_CMD.matcher(cmd).matches();
+    }
+
+    /** 发布后命令里是否调用了 unzip（行首 unzip、sudo unzip，或 && 链里的 unzip） */
+    private static boolean containsUnzipLine(String cmd) {
+        if (cmd == null) {
+            return false;
+        }
+        for (String line : cmd.split("\n")) {
+            String t = line.trim();
+            if (t.isEmpty() || t.startsWith("#")) {
+                continue;
+            }
+            if (t.matches("(?i)^(?:sudo\\s+)?unzip\\b.*") || t.matches("(?i).*&&\\s*(?:sudo\\s+)?unzip\\b.*")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 去掉「独立成行的 unzip 命令」，其余行原样保留。
+     * 只删整行就是 unzip 的情况（{@code unzip -o dist.zip}），不动 {@code cd x && unzip ...} 这类复合行。
+     */
+    private static String stripUnzipLines(String cmd) {
+        StringBuilder sb = new StringBuilder();
+        for (String line : cmd.split("\n", -1)) {
+            String t = line.trim();
+            if (t.matches("(?i)^(?:sudo\\s+)?unzip\\b[^&|;]*$")) {
+                continue;
+            }
+            sb.append(line).append('\n');
+        }
+        return sb.toString().trim();
+    }
+
+    /**
+     * 手动上传压缩包且配置里没有部署子目录时，把推导出的目录名记进配置，
+     * 让备份 / 清空 / 回滚 / 卡片展示都指向同一个目录（失败不影响本次发布）。
+     * <p>旧版本会把 dist.7z.zip 记成 dist.7z，这类带压缩包后缀的脏值也在这里顺手纠正。
+     */
+    private DeployTarget rememberFrontendFolder(DeployTarget target, String folder) {
+        if (target == null || ShellUtil.isBlank(folder)) {
+            return target;
+        }
+        String current = target.deployFolderName();
+        if (ShellUtil.isNotBlank(current) && !hasArchiveSuffix(current)) {
+            return target; // 已有正常值，不动
+        }
+        if (ShellUtil.isNotBlank(current) && current.trim().equals(folder)) {
+            return target;
+        }
+        try {
+            DeployTarget patch = target.copy();
+            patch.setFrontendFolder(folder);
+            return targetStore.save(patch);
+        } catch (Exception e) {
+            log.warn("[前端发布] 记录部署子目录失败（忽略）: {}", e.getMessage());
+            return target;
+        }
     }
 
     /**
@@ -630,9 +799,12 @@ public class DeployService {
 
     // ---------------------------------------------------------------- 前端静态资源发布
 
-    private void doFrontendDeploy(DeployTask task, ServerConfig config, DeployTarget target, File src) {
+    private void doFrontendDeploy(DeployTask task, ServerConfig config, DeployTarget target, File src, String folderName) {
         SshSession session = null;
         File zipFile = null;
+        // 本次实际使用的部署子目录要记进配置：否则备份列表 / 回滚 / 清空会按「发布目录本身」去找，
+        // 出现「服务器上有 dist.xxx.tar.gz，但历史版本页空空如也」的情况（手动上传 zip 时尤其常见）。
+        target = rememberFrontendFolder(target, folderName);
         // 步骤序列：连接→目录→备份→（清空）→上传→发布后命令。
         // 备份步骤固定存在，清空步骤由「清空后更新」开关决定（会使后续步骤索引后移）
         int idx = 2;
@@ -659,17 +831,17 @@ public class DeployService {
             }
             stepDone(task, 1, true, target.getRemoteDir(), t);
 
-            // 2. 备份旧版本（始终执行；把发布目录打包成 tar.gz 到备份目录，未配置时用 发布目录/backup）
+            // 2. 备份旧版本（始终执行；把发布目录打包成 tar.gz，未配置备份目录时就地存在发布目录下）
             t = System.currentTimeMillis();
             stepStart(task, backupIdx);
-            CommandResult backup = exec(session, config, backupScript(target));
+            CommandResult backup = exec(session, config, backupScript(target, folderName));
             stepDone(task, backupIdx, backup.isSuccess(), backup.getOutput(), t);
 
             // 2.5 清空目标目录（可选：勾选「清空后更新」时直接删除发布目录/文件夹名整个目录，再重建空目录）
             if (target.isClearBeforeDeploy()) {
                 t = System.currentTimeMillis();
                 stepStart(task, cleanIdx);
-                CommandResult clean = exec(session, config, cleanFrontendScript(target));
+                CommandResult clean = exec(session, config, cleanFrontendScript(target, folderName));
                 stepDone(task, cleanIdx, clean.isSuccess(), clean.getOutput(), t);
             }
 
@@ -677,28 +849,33 @@ public class DeployService {
             t = System.currentTimeMillis();
             stepStart(task, uploadIdx);
             String remoteBase = trimSlash(target.getRemoteDir());
-            // 本次是否在服务器上留下了 zip（留了就要在最后解压，无论来源是上传的压缩包还是现场打包的）
+            // 本次上传的源文件本身就是压缩包吗（按内容判断，扩展名不可信：dist.7z 可能被存成 dist.7z.zip）
+            ArchiveFormat srcFmt = detectArchive(src);
+            boolean srcArchive = srcFmt != ArchiveFormat.NONE;
+            // 本次是否在服务器上留下了压缩包（留了就要在最后解压，无论来源是上传的压缩包还是现场打包的）
             String uploadedZipName = null;
+            ArchiveFormat uploadedFmt = ArchiveFormat.NONE;
             // 解压后最终要落到的子目录名（发布目录/<这个>），与备份 / 清空步骤使用同一个目录
             String zipFolderName = null;
-            // 上传的本身就是 zip 时，即使没勾「压缩成 zip」也按 zip 方式处理，否则会原样落一个压缩包到发布目录
-            boolean uploadAsZip = target.isZip()
-                    || (src.isFile() && src.getName().toLowerCase().endsWith(".zip"));
+            // 上传的本身就是压缩包时，即使没勾「压缩成 zip」也按压缩包方式处理，否则会原样落一个压缩包到发布目录
+            boolean uploadAsZip = target.isZip() || srcArchive;
             if (uploadAsZip) {
-                // zip 文件名取「本机发布路径」推导出的文件夹名（如 web.zip），不再写死 dist.zip
-                String folder = target.deployFolderName();
-                zipFolderName = folder != null && !folder.trim().isEmpty() ? folder.trim() : "app";
-                String remoteZip = remoteBase + "/" + zipFolderName + ".zip";
+                // 包名取部署子目录名（如 web.zip）：优先本机发布路径末级目录名，
+                // 没有本机发布路径时取上传的压缩包文件名；后缀按真实格式，7z 就传 web.7z
+                zipFolderName = ShellUtil.isNotBlank(folderName) ? folderName.trim() : "app";
+                uploadedFmt = srcArchive ? srcFmt : ArchiveFormat.ZIP;
+                String remoteZip = remoteBase + "/" + zipFolderName + uploadedFmt.suffix;
                 SftpProgressMonitor mon;
                 long total;
-                if (src.isFile() && src.getName().toLowerCase().endsWith(".zip")) {
-                    // 用户上传的本身就是 zip：直接作为 <folder>.zip 上传，避免二次打包导致 zip 套 zip
+                if (srcArchive) {
+                    // 用户上传的本身就是压缩包：直接作为 <folder>.zip / <folder>.7z 上传，
+                    // 避免二次打包导致 zip 套 zip（内容格式与扩展名不一致时也能正确解压）
                     zipFile = null;
                     total = src.length();
                     mon = frontendMonitor(task, uploadIdx, total);
                     session.uploadViaStaging(src, remoteZip, mon);
                 } else {
-                    // 打成 <folder>.zip 上传到发布目录（由 frontendPostCmd 中的 unzip 解压）
+                    // 打成 <folder>.zip 上传到发布目录
                     String name = lastSegment(src.getName());
                     zipFile = File.createTempFile("fe-" + name + "-", ".zip");
                     zipPath(src, zipFile);
@@ -706,10 +883,12 @@ public class DeployService {
                     mon = frontendMonitor(task, uploadIdx, total);
                     session.uploadViaStaging(zipFile, remoteZip, mon);
                 }
-                // SFTP 直接写入目标目录可能无权限（/opt 等需 root），走中转目录 + su 提权复制
                 uploadedZipName = lastSegment(remoteZip);
                 stepDone(task, uploadIdx, true,
-                        "已上传 " + readableSize(total) + " → " + remoteZip, t);
+                        "已上传 " + readableSize(total) + " → " + remoteZip
+                                + (srcArchive && !remoteZip.toLowerCase().endsWith(src.getName().toLowerCase())
+                                ? "（原始文件名 " + src.getName() + "，按内容识别为 "
+                                + (uploadedFmt == ArchiveFormat.SEVEN_Z ? "7z" : "zip") + "）" : ""), t);
             } else {
                 // 直接递归上传整个目录 / 单文件到发布目录
                 if (src.isFile()) {
@@ -729,36 +908,70 @@ public class DeployService {
                 }
             }
 
-            // 4. 发布后执行命令；没填命令但有 zip 留在服务器上时，自动解压（上传压缩包场景不依赖用户配置）
+            // 4. 解压 + 发布后命令。
+            //    之前只要配置了「发布后命令」就直接执行，上传 7z 时命令里的 unzip 必然失败（返回码 9），
+            //    却因「前端发布命令失败也视为完成」被吞掉，结果目录里根本没解压。
+            //    现在：没命令 / 命令是自动生成的 unzip 模板 / 本次是 7z 而命令里含 unzip 时，
+            //    先由内置脚本按真实格式解压，再决定是否执行（或过滤后执行）原命令。
             t = System.currentTimeMillis();
             stepStart(task, postIdx);
             String post = target.getFrontendPostCmd();
-            boolean autoUnzipOk = true;
-            if (ShellUtil.isBlank(post) && uploadedZipName != null) {
-                // 判断压缩包内部结构：只有一层同名目录时直接解到发布目录，根上就是文件时解到「发布目录/文件夹名」
-                boolean srcIsZip = src.isFile() && src.getName().toLowerCase().endsWith(".zip");
-                String topDir = srcIsZip ? zipTopLevelDir(src) : zipFolderName;
+            boolean postHasUnzip = containsUnzipLine(post);
+            boolean needBuiltinUnzip = uploadedZipName != null
+                    && (ShellUtil.isBlank(post) || isAutoUnzipCmd(post)
+                    || (uploadedFmt == ArchiveFormat.SEVEN_Z && postHasUnzip));
+            StringBuilder detail = new StringBuilder();
+            boolean unzipped = false;
+            if (needBuiltinUnzip) {
+                // zip 才解析内部结构：只有一层同名目录时直接解到发布目录，根上就是文件时解到「发布目录/文件夹名」
+                String topDir = uploadedFmt == ArchiveFormat.ZIP
+                        ? (srcArchive ? zipTopLevelDir(src) : zipFolderName) : null;
                 CommandResult r = exec(session, config,
-                        unzipScript(remoteBase, uploadedZipName, zipFolderName, topDir));
-                autoUnzipOk = r.isSuccess();
+                        unzipScript(remoteBase, uploadedZipName, zipFolderName, topDir, uploadedFmt));
                 String out = ShellUtil.abbreviate(r.getOutput(), 1000);
-                stepDone(task, postIdx, autoUnzipOk,
-                        autoUnzipOk ? ("未配置发布后命令，已自动解压到 " + remoteBase + "/" + zipFolderName + "\n" + out)
-                                : ("自动解压失败（" + uploadedZipName + "）\n" + out), t);
-                log.info("[前端发布] 自动解压 {} 到 {}/{} 结果: {}", uploadedZipName, remoteBase, zipFolderName, out);
-            } else if (ShellUtil.isBlank(post)) {
-                stepDone(task, postIdx, true, "未配置发布后命令，跳过", t);
-            } else {
-                CommandResult r = exec(session, config, post);
-                // 前端发布：文件已推送完成，发布后命令（解压 / 复制等）无论返回码如何均视为发布成功，
-                // 仅在说明中记录返回码与输出，避免解压完成后的附加命令报错导致整体误判失败。
-                String detail = r.isSuccess() ? ShellUtil.abbreviate(r.getOutput(), 1000)
-                        : "发布后命令返回码 " + r.getExitCode() + "（已忽略，视为发布完成）\n"
-                                + ShellUtil.abbreviate(r.getOutput(), 1000);
-                stepDone(task, postIdx, true, detail, t);
+                String fmtName = uploadedFmt == ArchiveFormat.SEVEN_Z ? "7z" : "zip";
+                unzipped = r.isSuccess();
+                detail.append(unzipped
+                        ? "已按实际格式（" + fmtName + "）解压到 " + remoteBase + "/" + zipFolderName
+                        : "自动解压失败（" + uploadedZipName + "，格式 " + fmtName + "）");
+                detail.append('\n').append(out);
+                log.info("[前端发布] 解压 {}（{}）到 {}/{} 结果: {}",
+                        uploadedZipName, fmtName, remoteBase, zipFolderName, unzipped);
+                if (!unzipped) {
+                    // 解压失败不能算发布成功，否则用户会以为静态资源已更新
+                    stepDone(task, postIdx, false, detail.toString(), t);
+                    finishTask(task, config, target, "DEPLOY", task.startTime,
+                            "发布完成，但解压失败（请检查服务器是否安装 unzip / 7z 命令）", false);
+                    return;
+                }
             }
-            finishTask(task, config, target, "DEPLOY", task.startTime,
-                    autoUnzipOk ? "发布完成" : "发布完成，但自动解压失败（请检查服务器是否安装 unzip 或 jar 命令）", autoUnzipOk);
+            if (ShellUtil.isBlank(post)) {
+                if (!unzipped) {
+                    detail.append("未配置发布后命令，跳过");
+                }
+            } else if (isAutoUnzipCmd(post) && unzipped) {
+                detail.append("\n发布后命令是自动生成的 unzip 模板，已由内置解压替代，未重复执行");
+            } else {
+                // 本次是 7z 且命令里有 unzip 行：内置解压已完成，跳过这些必然失败的行，其余命令照常执行
+                boolean skipUnzipLines = unzipped && uploadedFmt == ArchiveFormat.SEVEN_Z && postHasUnzip;
+                String cmd = skipUnzipLines ? stripUnzipLines(post) : post;
+                if (ShellUtil.isBlank(cmd)) {
+                    detail.append("\n发布后命令只有 unzip，7z 包已由系统解压，命令已跳过");
+                } else {
+                    CommandResult r = exec(session, config, cmd);
+                    // 前端发布：文件已推送完成，发布后命令（reload / 复制等）无论返回码如何均视为发布成功，
+                    // 仅在说明中记录返回码与输出，避免附加命令报错导致整体误判失败。
+                    detail.append('\n').append(r.isSuccess() ? ShellUtil.abbreviate(r.getOutput(), 1000)
+                            : "发布后命令返回码 " + r.getExitCode() + "（已忽略，视为发布完成）\n"
+                                    + ShellUtil.abbreviate(r.getOutput(), 1000));
+                    if (skipUnzipLines) {
+                        detail.append("\n注意：本次上传的是 7z，发布后命令里的 unzip 行已自动跳过"
+                                + "（unzip 解不了 7z），建议从配置中删掉该行");
+                    }
+                }
+            }
+            stepDone(task, postIdx, true, detail.toString(), t);
+            finishTask(task, config, target, "DEPLOY", task.startTime, "发布完成", true);
         } catch (Exception e) {
             failTask(task, config, target, e);
         } finally {
@@ -995,6 +1208,12 @@ public class DeployService {
         return d;
     }
 
+    /** 前端发布目录：发布目录/部署子目录名；子目录名为空时就是发布目录本身 */
+    private static String frontendDir(DeployTarget t, String folder) {
+        String base = trimSlash(t.getRemoteDir());
+        return ShellUtil.isNotBlank(folder) ? base + "/" + trimSlash(folder) : base;
+    }
+
     private void deleteRecursive(File f) {
         if (f == null || !f.exists()) {
             return;
@@ -1120,15 +1339,16 @@ public class DeployService {
                                     String backupName) {
         long t = System.currentTimeMillis();
         stepStart(task, 1);
+        String restoreDir = frontendRestoreDir(target, backupName);
         // 备份包可能在配置的备份目录，也可能在发布目录（配置目录不可用时的回退位置）
-        CommandResult cr = exec(session, config, "mkdir -p " + ShellUtil.quote(target.effectiveFrontendDir()) + "\n"
+        CommandResult cr = exec(session, config, "mkdir -p " + ShellUtil.quote(restoreDir) + "\n"
                 + locateBackupCommand(target, backupName)
                 + "if [ -z \"$BF\" ]; then echo '备份文件不存在: " + backupName + "'; exit 1; fi\n"
-                + "tar xzf \"$BF\" -C " + ShellUtil.quote(target.effectiveFrontendDir())
+                + "tar xzf \"$BF\" -C " + ShellUtil.quote(restoreDir)
                 + " && echo ROLLBACK_OK\n");
         boolean ok = cr.isSuccess() && cr.getOutput().contains("ROLLBACK_OK");
-        stepDone(task, 1, ok, ok ? backupName + " → " + target.effectiveFrontendDir() : cr.getOutput(), t);
-        log.info("[回滚] 前端目录回滚结果: {}", ok ? "成功" : cr.getOutput());
+        stepDone(task, 1, ok, ok ? backupName + " → " + restoreDir : cr.getOutput(), t);
+        log.info("[回滚] 前端目录回滚结果: {}（目标 {}）", ok ? "成功" : cr.getOutput(), restoreDir);
 
         t = System.currentTimeMillis();
         stepStart(task, 2);
@@ -1718,10 +1938,9 @@ public class DeployService {
         }
         String name = target.getName() == null ? targetId : target.getName();
         if ("frontend".equals(target.getType())) {
-            // 前端静态资源：只需要发布目录与本机发布路径，不需要 jar 名称
-            if (ShellUtil.isBlank(target.getRemoteDir()) || ShellUtil.isBlank(target.getFrontendPath())) {
-                throw new IllegalArgumentException("发布配置「" + name
-                        + "」尚未填写发布目录与本机发布路径，请先编辑发布配置");
+            // 前端静态资源：只要求发布目录；本机发布路径可留空（改用手动上传压缩包）
+            if (ShellUtil.isBlank(target.getRemoteDir())) {
+                throw new IllegalArgumentException("发布配置「" + name + "」尚未填写发布目录，请先编辑发布配置");
             }
         } else if (target.isCustomDeploy()) {
             // 自定义部署：jar 名称由上传的文件自动识别，首次上传前允许为空，因此这里只校验收 jar 包目录
@@ -1978,8 +2197,16 @@ public class DeployService {
      * 备份文件名为 {@code <原文件名>.<yyyyMMddHHmmss>}，回滚时按 jar 名前缀匹配。
      */
     private String backupScript(DeployTarget t) {
+        return backupScript(t, t == null ? null : t.deployFolderName());
+    }
+
+    /**
+     * 同 {@link #backupScript(DeployTarget)}，但由调用方指定前端部署子目录名
+     * （手动上传压缩包时子目录可能来自压缩包文件名，配置里还没记录）。
+     */
+    private String backupScript(DeployTarget t, String folder) {
         if ("frontend".equals(t.getType())) {
-            return frontendBackupScript(t);
+            return frontendBackupScript(t, folder);
         }
         String remoteDir = trimSlash(t.getRemoteDir());
         String confDir = trimSlash(t.effectiveConfDir());
@@ -2055,12 +2282,16 @@ public class DeployService {
 
     /**
      * 前端类型备份：只把发布目录里的内容（不含外层目录层级）打包成 tar.gz。
-     * 备份目录未配置时用 {@code 发布目录/backup}（避免备份包落在站点根目录被外部下载）；
+     * 备份目录未配置时就地存在发布目录下（{@code 发布目录/dist.时间戳.tar.gz}，与 dist 同级）；
      * 配置了但目录不可用时回退到发布目录根目录。
      * 用「-C 发布目录 .」打包内容本身，与回滚时的「tar xzf -C 发布目录」解压保持一致。
      */
     private String frontendBackupScript(DeployTarget t) {
-        String dir = trimSlash(t.effectiveFrontendDir());
+        return frontendBackupScript(t, t.deployFolderName());
+    }
+
+    private String frontendBackupScript(DeployTarget t, String folder) {
+        String dir = trimSlash(frontendDir(t, folder));
         String base = lastSegment(dir);
         String remoteRoot = trimSlash(t.getRemoteDir());
         String defaultDir = trimSlash(t.effectiveBackupDir());
@@ -2154,9 +2385,13 @@ public class DeployService {
      * 禁止删除，跳过清空并按覆盖更新执行。
      */
     private String cleanFrontendScript(DeployTarget t) {
-        String dir = trimSlash(t.effectiveFrontendDir());
-        // 文件夹名由「本机发布路径」末级目录名推导，仅含最后一级、不含路径分隔符，只需防范 ".."
-        String fn = t.deployFolderName();
+        return cleanFrontendScript(t, t.deployFolderName());
+    }
+
+    private String cleanFrontendScript(DeployTarget t, String folder) {
+        String dir = trimSlash(frontendDir(t, folder));
+        // 文件夹名由「本机发布路径」末级目录名或手动上传的压缩包名推导，仅含最后一级、不含路径分隔符，只需防范 ".."
+        String fn = folder == null ? null : folder.trim();
         StringBuilder sb = new StringBuilder();
         boolean safe = !ShellUtil.isBlank(fn) && !fn.contains("..");
         if (safe) {
@@ -2207,15 +2442,21 @@ public class DeployService {
     }
 
     /**
-     * 自动解压脚本：把服务器上的 zip 解到 {@code <发布目录>/<folder>}（备份、清空用的也是这个目录）。
+     * 自动解压脚本：把服务器上的压缩包解到 {@code <发布目录>/<folder>}（备份、清空用的也是这个目录）。
      * <ul>
-     *   <li>压缩包内是「一层目录 + 文件」（常见于右键压缩整个 dist 文件夹）：解到发布目录；
+     *   <li>zip 且包内是「一层目录 + 文件」（常见于右键压缩整个 dist 文件夹）：解到发布目录；
      *       该目录名与 folder 不同时再改名为 folder，保证最终路径一致；</li>
-     *   <li>压缩包内根上直接是文件（{@code cd dist && zip -r x.zip .}）：用 {@code -d folder} 解到子目录。</li>
+     *   <li>zip 且包内根上直接是文件（{@code cd dist && zip -r x.zip .}）：用 {@code -d folder} 解到子目录；</li>
+     *   <li>7z：先解到临时目录，再把「唯一顶层目录」或全部内容规整到 folder，兼容两种打包习惯。</li>
      * </ul>
-     * 优先 unzip，没有则退回 JDK 的 jar xf；都没有时报错并让任务失败（不会把 zip 当成功解压）。
+     * zip 优先 unzip，没有则退回 JDK 的 jar xf；7z 需要服务器安装 p7zip（7z / 7za / 7zr）。
+     * 都不可用时明确失败，不会把未解压当成功。
      */
-    private static String unzipScript(String remoteBase, String zipName, String folder, String topDir) {
+    private static String unzipScript(String remoteBase, String zipName, String folder, String topDir,
+                                      ArchiveFormat fmt) {
+        if (fmt == ArchiveFormat.SEVEN_Z) {
+            return unzip7zScript(remoteBase, zipName, folder);
+        }
         String base = ShellUtil.quote(remoteBase);
         String z = ShellUtil.quote(zipName);
         String f = ShellUtil.quote(folder);
@@ -2253,6 +2494,48 @@ public class DeployService {
             sb.append("fi\n");
         }
         sb.append("rm -f \"$B/$Z\" && echo '已解压到 ").append(remoteBase).append('/').append(folder).append("'\n");
+        return sb.toString();
+    }
+
+    /**
+     * 7z 解压脚本：解到临时目录后规整到 {@code <发布目录>/<folder>}。
+     * 包内只有一个顶层目录时直接把它变成 folder（避免多套一层），否则把内容全部放进 folder。
+     */
+    private static String unzip7zScript(String remoteBase, String zipName, String folder) {
+        String base = ShellUtil.quote(remoteBase);
+        String f = ShellUtil.quote(folder);
+        StringBuilder sb = new StringBuilder();
+        sb.append("cd ").append(base).append(" || exit 1\n");
+        sb.append("B=\"$(pwd)\"\n");
+        sb.append("Z=").append(ShellUtil.quote(zipName)).append("\n");
+        sb.append("F=").append(f).append("\n");
+        sb.append("SEVEN=''\n");
+        sb.append("for c in 7z 7za 7zr; do\n");
+        sb.append("  if command -v \"$c\" >/dev/null 2>&1; then SEVEN=\"$c\"; break; fi\n");
+        sb.append("done\n");
+        sb.append("if [ -z \"$SEVEN\" ]; then\n");
+        sb.append("  echo '解压失败：服务器上没有 7z 命令，无法解压 7z 包。请安装 p7zip"
+                + "（CentOS: yum install -y p7zip / Ubuntu: apt-get install -y p7zip-full），"
+                + "或改用 zip 打包后上传'; exit 1\n");
+        sb.append("fi\n");
+        sb.append("T=\"$B/.extract-$$\"\n");
+        sb.append("rm -rf \"$T\" && mkdir -p \"$T\" || exit 1\n");
+        sb.append("\"$SEVEN\" x -y -o\"$T\" \"$B/$Z\" >/dev/null || { rm -rf \"$T\"; "
+                + "echo '解压失败：7z 返回错误，压缩包可能已损坏'; exit 1; }\n");
+        sb.append("rm -rf \"$T/__MACOSX\"\n");
+        sb.append("N=$(ls -A \"$T\" | wc -l | tr -d ' ')\n");
+        sb.append("ONE=$(ls -A \"$T\" | head -n 1)\n");
+        sb.append("if [ \"$N\" = \"1\" ] && [ -d \"$T/$ONE\" ]; then\n");
+        sb.append("  rm -rf \"$F\" && mv \"$T/$ONE\" \"$F\" || exit 1\n");
+        sb.append("else\n");
+        sb.append("  rm -rf \"$F\" && mkdir -p \"$F\" || exit 1\n");
+        sb.append("  for x in \"$T\"/* \"$T\"/.[!.]* \"$T\"/..?*; do\n");
+        sb.append("    [ -e \"$x\" ] || continue\n");
+        sb.append("    mv \"$x\" \"$F/\" || exit 1\n");
+        sb.append("  done\n");
+        sb.append("fi\n");
+        sb.append("rm -rf \"$T\" \"$B/$Z\" && echo '已解压到 ")
+                .append(remoteBase).append('/').append(folder).append("'\n");
         return sb.toString();
     }
 
@@ -2315,8 +2598,30 @@ public class DeployService {
 
     /** 前端备份包名（形如 ^web\.[0-9]{14}\.tar\.gz$），避免把发布根目录里无关的 tar.gz 当成备份清理掉 */
     private static String frontendBackupRegex(DeployTarget t) {
+        // 部署子目录还没确定（旧配置 / 本机路径与上传文件都没提供）：备份目录里只会有本工具生成的
+        // <目录名>.<时间戳>.tar.gz，此时放宽匹配，避免「文件明明在服务器上，历史版本却是空」。
+        if (t.deployFolderName() == null) {
+            return "^[A-Za-z0-9._-]+\\.[0-9]{14}\\.tar\\.gz$";
+        }
         String base = lastSegment(trimSlash(t.effectiveFrontendDir()));
         return "^(" + regexEscape(base) + "\\.[0-9]{14}\\.tar\\.gz)$";
+    }
+
+    /**
+     * 前端回滚的解压目标目录：优先按配置推导（remoteDir/子目录）；
+     * 配置里没有子目录时从备份文件名推断（dist.20261203170319.tar.gz → remoteDir/dist），
+     * 包名等于发布目录末级名时说明备份的就是发布目录本身，解回 remoteDir。
+     */
+    private static String frontendRestoreDir(DeployTarget t, String backupName) {
+        String root = trimSlash(t.getRemoteDir());
+        String folder = t.deployFolderName();
+        if (folder == null && ShellUtil.isNotBlank(backupName)) {
+            String prefix = backupName.replaceAll("(?i)\\.[0-9]{14}\\.tar\\.gz$", "");
+            if (!prefix.isEmpty() && !prefix.equals(lastSegment(root))) {
+                folder = prefix;
+            }
+        }
+        return folder == null ? root : root + "/" + folder;
     }
 
     /**
