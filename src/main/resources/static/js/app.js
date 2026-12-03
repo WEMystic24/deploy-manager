@@ -1833,11 +1833,11 @@
       return;
     }
     busy(btn, true);
-    $('statusCards').innerHTML = '<div class="stat"><div class="k">状态</div><div class="v"><span class="loading"></span> 查询中</div></div>';
+    renderStatusPlaceholder();
     getJson('/api/apps/' + currentTarget.id + '/status').then(function (st) {
       renderStatus(st);
     }).catch(function (e) {
-      $('statusCards').innerHTML = '<div class="stat"><div class="k">状态</div><div class="v"><span class="tag err">查询失败</span></div></div>';
+      renderStatusPlaceholder('查询失败', e.message);
       toast(e.message, 'err');
     }).then(function () {
       busy(btn, false);
@@ -1872,6 +1872,74 @@
     return main;
   }
 
+  /** 状态卡片统一渲染：cards 为 [标题, 值(已转义 HTML), 附加 class] 数组 */
+  function renderStatusCards(cards) {
+    $('statusCards').innerHTML = cards.map(function (c) {
+      return '<div class="stat' + (c[2] ? ' ' + c[2] : '') + '"><div class="k">' + c[0]
+        + '</div><div class="v">' + c[1] + '</div></div>';
+    }).join('');
+  }
+
+  /**
+   * 查询中的占位卡片：先按最终布局把 7 张卡全部铺出来（目录 / 启动命令用配置里的值先填上），
+   * 只有要等服务器返回的字段用「—」占位，这样查询过程中版面不会先塌成一张小卡再撑开。
+   */
+  function renderStatusPlaceholder(tagText, failMsg) {
+    var t = currentTarget || {};
+    var tag = tagText
+      ? '<span class="tag err">' + escapeHtml(tagText) + '</span>'
+      : '<span class="loading"></span> 查询中';
+    var cards = [
+      ['运行状态', tag, ''],
+      ['进程 PID', '<span class="v-wait">—</span>', ''],
+      ['启动时间', '<span class="v-wait">—</span>', ''],
+      ['运行时长', '<span class="v-wait">—</span>', ''],
+      ['占用内存', '<span class="v-wait">—</span>', ''],
+      ['jar 包目录', escapeHtml(t.remoteDir || '-'), ''],
+      ['启动命令', '<code class="cmd-text">' + escapeHtml(guessStartCommand(t) || '-') + '</code>', 'wide']
+    ];
+    if (failMsg) {
+      cards.push(['失败原因', escapeHtml(failMsg), 'wide']);
+    }
+    renderStatusCards(cards);
+  }
+
+  /** 前端按发布配置推算启动命令（与后端 displayStartCommand 一致），用于查询中的占位展示 */
+  function guessStartCommand(t) {
+    if (!t) {
+      return '';
+    }
+    var dir = trimEndSlash(t.remoteDir || '');
+    var name = t.primaryJar || t.jarName || ((t.jarNames && t.jarNames[0]) || '');
+    var jarPath;
+    if (name.indexOf('/') >= 0) {
+      jarPath = name;
+    } else {
+      jarPath = name ? (dir ? dir + '/' + name : name) : (dir ? dir + '/<jar名>' : '<jar名>');
+    }
+    var logFile = t.infoLogFile
+      || (dir ? dir + '/logs/' + ((t.jarName || '').replace(/\.jar$/i, '') || 'app') + '.log' : '<日志文件>');
+    var javaCmd = (t.javaCmd || 'java').trim();
+    var jvm = (t.jvmOpts || '').trim();
+    var args = (t.appArgs || '').trim();
+    if (t.startCommand && t.startCommand.trim()) {
+      return t.startCommand.trim()
+        .replace(/\{remoteDir\}/g, dir)
+        .replace(/\{jarPath\}/g, jarPath)
+        .replace(/\{jarName\}/g, t.jarName || '')
+        .replace(/\{logFile\}|\{infoLogFile\}/g, logFile)
+        .replace(/\{javaCmd\}/g, javaCmd)
+        .replace(/\{jvmOpts\}/g, jvm)
+        .replace(/\{appArgs\}/g, args);
+    }
+    var parts = ['nohup', javaCmd];
+    if (jvm) { parts.push(jvm); }
+    parts.push('-jar', jarPath);
+    if (args) { parts.push(args); }
+    parts.push('>>', logFile, '2>&1', '&');
+    return parts.join(' ');
+  }
+
   function renderStatus(st) {
     var tag = !st.connected ? '<span class="tag err">连接失败</span>'
       : (st.running ? '<span class="tag run">运行中</span>' : '<span class="tag stop">未运行</span>');
@@ -1888,9 +1956,7 @@
     if (!st.connected && st.message) {
       cards.push(['失败原因', escapeHtml(st.message), 'wide']);
     }
-    $('statusCards').innerHTML = cards.map(function (c) {
-      return '<div class="stat' + (c[2] ? ' ' + c[2] : '') + '"><div class="k">' + c[0] + '</div><div class="v">' + c[1] + '</div></div>';
-    }).join('');
+    renderStatusCards(cards);
 
     // 发布配置卡片上的状态点：按运行状态着色（绿=运行中 / 灰=已停止 / 红=异常或连接失败）
     applyTargetState(st.targetId, st);

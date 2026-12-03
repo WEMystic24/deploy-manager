@@ -568,6 +568,12 @@ button:disabled {
   margin-left: 6px;
 }
 
+/* 查询中占位：等待服务器返回的字段用浅色「—」占位，避免和真实的「-」混淆 */
+.stat .v .v-wait {
+  color: #c3ccd8;
+  font-weight: 400;
+}
+
 h3.section {
   font-size: 14px;
   margin-bottom: 12px;
