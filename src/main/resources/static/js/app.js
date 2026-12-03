@@ -735,6 +735,34 @@
     });
   }
 
+  /**
+   * 任务完成后就地刷新卡片的只读信息（目前是「最近发布」）。
+   * 发布成功后后端会记录最近发布时间，但卡片是打开页面时拉取的列表，不重新拉就一直是旧值（显示“从未发布”）。
+   * 这里只更新对应字段与那行文字，不重建卡片，避免打断用户操作。
+   */
+  function refreshTargetMeta() {
+    if (!current || !targets.length) {
+      return;
+    }
+    getJson('/api/servers/' + current.id + '/targets').then(function (list) {
+      var byId = {};
+      (list || []).forEach(function (t) { byId[t.id] = t; });
+      targets.forEach(function (t) {
+        if (byId[t.id]) {
+          t.lastDeployTime = byId[t.id].lastDeployTime;
+        }
+      });
+      Array.prototype.forEach.call(document.querySelectorAll('#targetList .target-card'), function (card) {
+        var id = card.getAttribute('data-tid');
+        var sub = card.querySelector('.target-sub');
+        var t = targets.filter(function (x) { return x.id === id; })[0];
+        if (!t || !sub) { return; }
+        sub.innerHTML = '最近发布：'
+          + (t.lastDeployTime ? '<b>' + escapeHtml(t.lastDeployTime) + '</b>' : '从未发布');
+      });
+    }).catch(function () { /* 只是展示信息，失败静默 */ });
+  }
+
   /** 渲染发布配置卡片列表：每个发布配置独立操作（上传 / 本机路径 / 启停 / 回滚 / 编辑 / 删除） */
   function renderTargets() {
     var box = $('targetList');
@@ -744,6 +772,7 @@
       var isFe = t.type === 'frontend';
       var card = document.createElement('div');
       card.className = 'target-card' + (currentTarget && currentTarget.id === t.id ? ' active' : '');
+      card.setAttribute('data-tid', t.id);
       var meta;
       if (isFe) {
         meta = '前端 · ' + (t.remoteDir || '未设置目录')
@@ -2003,6 +2032,8 @@
         $('uploadBox').style.display = 'none';
         try { renderResult(JSON.parse(ev.data)); } catch (e) { /* ignore */ }
         es.close();
+        // 发布成功后后端已记录「最近发布」时间，这里回填到卡片上（否则一直是旧的“从未发布”）
+        refreshTargetMeta();
         resolve(true);
       });
       // 连接级错误（任务不存在 / 刷新后 taskId 失效）
