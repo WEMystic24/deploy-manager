@@ -200,10 +200,9 @@
       cb.checked = false;
     }
     if (tip && isKey) {
-      tip.textContent = '当前为私钥登录，不使用密码，动态码仅适用于账号密码登录。';
+      tip.textContent = '私钥登录不适用';
     } else if (tip) {
-      tip.textContent = '开启后，首次连接该服务器前会弹窗要求输入动态码，提交后拼接到密码末尾一起用于 SSH 登录；'
-        + '动态码不写入配置文件，仅在服务内存中保留 5 分钟。';
+      tip.textContent = '连接时弹窗输入';
     }
   }
 
@@ -509,6 +508,37 @@
       .catch(function (e) { toast(e.message, 'err'); });
   }
 
+  /**
+   * 服务器拖拽排序：把 draggedId 插到 targetId 之前/之后。
+   * 全局 servers 数组顺序即各文件夹内的显示顺序（folderSections 保持该顺序）；
+   * 跨文件夹拖拽请继续用「拖到文件夹标题条」的归类逻辑。
+   */
+  function reorderServers(draggedId, targetId, after) {
+    var dragged = servers.filter(function (x) { return x.id === draggedId; })[0];
+    var target = servers.filter(function (x) { return x.id === targetId; })[0];
+    if (!dragged || !target) {
+      return;
+    }
+    // 同一文件夹内：先按目标位置重排；不同文件夹：落到目标所在位置（保持原分组不变）
+    var without = servers.filter(function (x) { return x.id !== draggedId; });
+    var idx = -1;
+    for (var i = 0; i < without.length; i++) {
+      if (without[i].id === targetId) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx < 0) {
+      return;
+    }
+    without.splice(after ? idx + 1 : idx, 0, dragged);
+    servers = without;
+    renderServerList();
+    // 持久化到后端（失败时提示，下次加载会恢复原顺序）
+    postJson('/api/servers/reorder', { ids: servers.map(function (x) { return x.id; }) })
+      .catch(function (e) { toast('保存服务器顺序失败：' + e.message, 'err'); });
+  }
+
   /** 拖拽落点是在目标元素的上半还是下半（上半插到之前，下半插到之后） */
   function dropAfterHalf(e) {
     var rect = e.currentTarget.getBoundingClientRect();
@@ -582,6 +612,38 @@
     li.addEventListener('dragend', function () {
       dragServerId = null;
       li.classList.remove('dragging');
+    });
+    // 服务器拖拽排序：拖到另一台服务器上，按落点上/下半决定插到它之前/之后
+    li.addEventListener('dragover', function (e) {
+      if (!dragServerId || dragServerId === s.id) {
+        return;
+      }
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'move';
+      }
+      var rect = li.getBoundingClientRect();
+      var after = e.clientY > rect.top + rect.height / 2;
+      li.classList.toggle('drop-after', after);
+      li.classList.toggle('drop-before', !after);
+    });
+    li.addEventListener('dragleave', function (e) {
+      if (e.relatedTarget && li.contains(e.relatedTarget)) {
+        return;
+      }
+      li.classList.remove('drop-before');
+      li.classList.remove('drop-after');
+    });
+    li.addEventListener('drop', function (e) {
+      li.classList.remove('drop-before');
+      li.classList.remove('drop-after');
+      if (!dragServerId || dragServerId === s.id) {
+        return;
+      }
+      e.preventDefault();
+      var rect = li.getBoundingClientRect();
+      var after = e.clientY > rect.top + rect.height / 2;
+      reorderServers(dragServerId, s.id, after);
     });
     var delEl = li.querySelector('.del-x');
     delEl.onclick = function (e) {
@@ -824,7 +886,7 @@
         if (!t) { return; }
         var metaEl = card.querySelector('.target-meta');
         if (metaEl) {
-          metaEl.textContent = targetMetaText(t);
+          metaEl.innerHTML = targetMetaHtml(t);
         }
         if (sub) {
           sub.innerHTML = '最近发布：'
@@ -906,23 +968,35 @@
   }
 
   /** 状态点定时刷新已取消：只在进入页面 / 切换服务器、以及每次操作（部署 / 启停 / 重启 / 回滚）结束后查询 */
-  /** 卡片上的配置摘要（发布目录 / jar / 本机路径等），渲染与刷新共用 */
-  function targetMetaText(t) {
-    if (!t) { return ''; }
+  /**
+   * 卡片上的配置摘要（发布目录 / jar / 本机路径等），按「一行一件事」返回数组。
+   * 以前拼成一整行，jar 路径 + conf 路径一长就挤在一起看不清，这里拆成多行渲染。
+   */
+  function targetMetaLines(t) {
+    if (!t) { return []; }
     if (t.type === 'frontend') {
-      return '前端 · ' + (t.remoteDir || '未设置目录')
-        + (feFolder(t) ? '/' + feFolder(t) : '')
-        + (t.zip ? ' · 压缩zip' : '')
-        + (t.frontendPath ? ' · 本机: ' + t.frontendPath : ' · 手动上传 zip');
+      var dir = '前端 · ' + (t.remoteDir || '未设置目录') + (feFolder(t) ? '/' + feFolder(t) : '')
+        + (t.zip ? ' · 压缩zip' : '');
+      return [dir, t.frontendPath ? '本机: ' + t.frontendPath : '手动上传 zip / 7z'];
     }
     if (isCustomBackend(t)) {
       var cj = (t.jarNames && t.jarNames.length) ? t.jarNames : (t.jarName ? [t.jarName] : []);
-      return '自定义 · ' + (t.remoteDir || '未设置目录')
-        + ' · ' + (cj.length ? (cj.length + ' 个 jar：' + cj.join(', ')) : '未设置 jar')
-        + (t.confDir ? ' · conf: ' + t.confDir : '');
+      var lines = ['自定义 · ' + (t.remoteDir || '未设置目录'),
+        cj.length ? (cj.length + ' 个 jar：' + cj.join(', ')) : '未设置 jar'];
+      if (t.confDir) { lines.push('conf: ' + t.confDir); }
+      return lines;
     }
-    return (t.remoteDir || '未设置目录') + '/' + (t.jarName || '未设置 jar')
-      + (t.confDir ? ' · conf: ' + t.confDir : '');
+    var out = [(t.remoteDir || '未设置目录') + '/' + (t.jarName || '未设置 jar')];
+    if (t.confDir) { out.push('conf: ' + t.confDir); }
+    return out;
+  }
+
+  /** 多行摘要的 HTML（每行一个 span，样式里按列排布；路径在 / 处优先断行，避免把文件名劈成两半） */
+  function targetMetaHtml(t) {
+    return targetMetaLines(t).map(function (line) {
+      var html = escapeHtml(line).replace(/\//g, '/<wbr>');
+      return '<span class="meta-line">' + html + '</span>';
+    }).join('');
   }
 
   /** 渲染发布配置卡片列表：每个发布配置独立操作（上传 / 本机路径 / 启停 / 回滚 / 编辑 / 删除） */
@@ -935,7 +1009,7 @@
       var card = document.createElement('div');
       card.className = 'target-card' + (currentTarget && currentTarget.id === t.id ? ' active' : '');
       card.setAttribute('data-tid', t.id);
-      var meta = targetMetaText(t);
+      var meta = targetMetaHtml(t);
       var btns = '<button class="primary" data-act="onedeploy" title="'
         + (isFe ? (t.frontendPath
                     ? '按本机发布路径直接发布（上传并执行发布后命令）'
@@ -964,7 +1038,7 @@
         + '<label class="target-sel" title="勾选后可用「并行一键发布」批量发布（跨服务器同时开始）"><input type="checkbox" class="target-check"' + (selectedTargetIds[t.id] ? ' checked' : '') + '></label>'
         + '<span class="dot' + targetDotClass(t) + '" id="tdot-' + t.id + '" title="' + escapeHtml(targetDotTitle(t)) + '"></span>'
         + '<span class="target-name">' + escapeHtml(t.name || '未命名') + '</span>'
-        + '<span class="target-meta">' + escapeHtml(meta) + '</span>'
+        + '<span class="target-meta">' + meta + '</span>'
         + '<span class="target-btns">' + btns + '</span></div>'
         + '<div class="target-sub">最近发布：'
         + (t.lastDeployTime ? '<b>' + escapeHtml(t.lastDeployTime) + '</b>' : '从未发布')
@@ -1650,17 +1724,6 @@
         if (t0 === 'frontend' && zc && zc.checked && isAutoUnzipCmd($('t-frontendPostCmd').value)) {
           var fld = feFolderInput();
           $('t-frontendPostCmd').value = defaultUnzipCmd($('t-remoteDir') ? $('t-remoteDir').value : '', fld);
-        }
-      };
-    }
-    // 部署子目录变化时，同步默认解压命令里的 zip 文件名
-    var ff = $('t-frontendFolder');
-    if (ff) {
-      ff.oninput = function () {
-        var zc2 = $('t-zip');
-        if (zc2 && zc2.checked && isAutoUnzipCmd($('t-frontendPostCmd').value)) {
-          $('t-frontendPostCmd').value = defaultUnzipCmd(
-            $('t-remoteDir') ? $('t-remoteDir').value : '', feFolderInput());
         }
       };
     }

@@ -1,10 +1,10 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Java 发布管理平台</title>
-  <link rel="stylesheet" href="css/style.css?v=17">
+  <link rel="stylesheet" href="css/style.css?v=18">
 </head>
 <body>
 
@@ -290,12 +290,11 @@
           <input type="password" id="f-password" placeholder="编辑时留空表示不修改">
           <button type="button" class="pwd-eye" data-toggle="f-password" title="显示密码">👁</button>
         </div>
+        <label class="check-line">
+          <input type="checkbox" id="f-dynamicCodeEnabled">
+          <span class="sw-text">开启动态码<span class="hint inline" id="dynamicCodeTip">连接时弹窗输入</span></span>
+        </label>
         <div class="hint">密码加密后保存到 data/servers.json</div>
-      </div>
-      <div class="field">
-        <label>登录动态码</label>
-        <label class="check"><input type="checkbox" id="f-dynamicCodeEnabled"> 开启动态码（MFA / 二次验证）</label>
-        <div class="hint" id="dynamicCodeTip">开启后，首次连接该服务器前会弹窗要求输入动态码，提交后拼接到密码末尾一起用于 SSH 登录；动态码不写入配置文件，仅在服务内存中保留 5 分钟。</div>
       </div>
       <div class="field">
         <label>私钥路径</label>
@@ -311,7 +310,10 @@
       <div class="field full">
         <label>提权（登录后切换用户）</label>
         <div class="su-box">
-          <label class="check"><input type="checkbox" id="f-suEnabled"> 默认以提权账号执行（发布、启停、终端都默认用它，不用再手动切换）</label>
+          <label class="check-line">
+            <input type="checkbox" id="f-suEnabled">
+            <span class="sw-text">默认以提权账号执行<span class="hint inline">发布 / 启停 / 终端均默认提权</span></span>
+          </label>
           <div class="row" style="margin-top:8px">
             <input type="text" id="f-suUser" placeholder="目标用户，默认 root" style="width:200px">
             <div class="pwd-wrap">
@@ -319,12 +321,9 @@
               <button type="button" class="pwd-eye" data-toggle="f-suPassword" title="显示密码">👁</button>
             </div>
           </div>
-          <div class="hint">
-            <b>只想手动切换？</b>只填目标用户和 su 密码、<b>不勾选</b>即可：发布 / 启停仍用登录账号，
-            终端工具栏的「执行身份」里可随时切到提权账号。密码同样加密保存。
-          </div>
-          <label class="check" id="suClearWrap" style="display:none;margin-top:6px">
-            <input type="checkbox" id="f-clearSuPassword"> 清除已保存的 su 密码（保存后终端不再提供提权切换）
+          <label class="check-line" id="suClearWrap" style="display:none;margin-top:8px">
+            <input type="checkbox" id="f-clearSuPassword">
+            <span class="sw-text">清除已保存的 su 密码<span class="hint inline">保存后终端不再提供提权切换</span></span>
           </label>
         </div>
       </div>
@@ -386,14 +385,14 @@
             <input type="radio" name="t-type" value="backend" checked>
             <span class="radio-card-in">
               <span class="radio-card-name">后端</span>
-              <span class="radio-card-desc">Java 应用：jar / java / 启动参数等完整配置</span>
+              <span class="radio-card-desc">jar 应用，完整启停配置</span>
             </span>
           </label>
           <label class="radio-card">
             <input type="radio" name="t-type" value="frontend">
             <span class="radio-card-in">
               <span class="radio-card-name">前端</span>
-              <span class="radio-card-desc">静态资源：本机目录发布或手动上传 zip</span>
+              <span class="radio-card-desc">静态资源，目录推送或上传压缩包</span>
             </span>
           </label>
         </div>
@@ -407,14 +406,14 @@
             <input type="radio" name="t-deployMode" value="default" checked>
             <span class="radio-card-in">
               <span class="radio-card-name">默认部署</span>
-              <span class="radio-card-desc">单个 jar，自动生成启动命令（可选自定义）</span>
+              <span class="radio-card-desc">单 jar，自动生成启动命令</span>
             </span>
           </label>
           <label class="radio-card">
             <input type="radio" name="t-deployMode" value="custom">
             <span class="radio-card-in">
               <span class="radio-card-name">自定义部署</span>
-              <span class="radio-card-desc">可一次上传更新多个 jar 包</span>
+              <span class="radio-card-desc">多 jar 一次上传更新</span>
             </span>
           </label>
         </div>
@@ -431,7 +430,7 @@
           <input type="text" class="grow" id="t-remoteDir" placeholder="/opt/app/order">
           <button type="button" class="pick-path" data-field="remoteDir" data-mode="dir" title="在 SFTP 浏览中选择远程目录">浏览</button>
         </div>
-        <div class="hint" id="t-remoteDirHint">jar 包上传到该目录，目录不存在会自动创建；应用也在该目录下启动</div>
+        <div class="hint" id="t-remoteDirHint">应用在此目录启动，不存在自动创建</div>
       </div>
 
       <div class="field full">
@@ -440,7 +439,7 @@
           <input type="text" class="grow" id="t-backupDir" placeholder="留空：就地备份（后端 jar 包目录 / 前端发布目录）">
           <button type="button" class="pick-path" data-field="backupDir" data-mode="dir" title="在 SFTP 浏览中选择远程目录">浏览</button>
         </div>
-        <div class="hint">发布前<b>始终自动备份</b>。留空时就地备份：后端存为「jar 名.时间戳」，前端存为「发布目录/dist.时间戳.tar.gz」（与 dist 同级）；填写则统一备份到这里。</div>
+        <div class="hint">发布前<b>始终自动备份</b>；留空就地备份，填写则备份到此目录</div>
       </div>
 
       <!-- 后端专属：conf 目录与配置文件上传 -->
@@ -451,12 +450,12 @@
             <input type="text" class="grow" id="t-confDir" placeholder="留空默认 jar 包目录/conf">
             <button type="button" class="pick-path" data-field="confDir" data-mode="dir" title="在 SFTP 浏览中选择远程目录">浏览</button>
           </div>
-          <div class="hint">yml / properties 等配置文件所在目录，选填；留空则使用「jar 包目录/conf」。已配置该目录时发布会自动创建。</div>
+          <div class="hint">配置文件目录，留空默认 jar 包目录/conf</div>
         </div>
         <div class="field full">
           <label>上传 conf 文件（可多选）</label>
           <input type="file" id="t-confFiles" multiple style="width:100%">
-          <div class="hint">点「保存并上传文件」时才会把所选文件上传到 conf 目录（同名覆盖、不重启）；只点「保存」不会上传任何文件。只取文件名，不保留子目录结构。</div>
+          <div class="hint">点「保存并上传文件」才会上传（同名覆盖、不重启）</div>
         </div>
       </div>
 
@@ -468,7 +467,7 @@
             <div class="field default-only">
               <label>jar 包名称 *</label>
               <input type="text" id="t-jarName" placeholder="order-service.jar">
-              <div class="hint">远程统一使用该文件名，便于启停与备份</div>
+              <div class="hint">远程统一使用该文件名</div>
             </div>
             <div class="field custom-only">
               <label>主 jar 包（状态查询用）</label>
@@ -485,7 +484,7 @@
                 <input type="text" class="grow" id="t-infoLogFile" placeholder="留空默认 jar 包目录/logs/jar名.log">
                 <button type="button" class="pick-path" data-field="infoLogFile" data-mode="file" title="在 SFTP 浏览中选择日志文件（文件还不存在时可先选目录）">浏览</button>
               </div>
-              <div class="hint">默认启动命令的输出去向；运行日志页「info」页签读取该文件</div>
+              <div class="hint">留空默认 jar 目录/logs/jar名.log，「info」页签读取</div>
             </div>
             <div class="field">
               <label>error 日志文件</label>
@@ -493,7 +492,7 @@
                 <input type="text" class="grow" id="t-errorLogFile" placeholder="留空默认 jar 包目录/logs/jar名-error.log">
                 <button type="button" class="pick-path" data-field="errorLogFile" data-mode="file" title="在 SFTP 浏览中选择日志文件（文件还不存在时可先选目录）">浏览</button>
               </div>
-              <div class="hint">错误日志,「error」页签读取该文件</div>
+              <div class="hint">留空默认 jar 目录/logs/jar名-error.log</div>
             </div>
             <div class="field">
               <label>启动前命令</label>
@@ -516,22 +515,18 @@
           <div class="field full custom-only">
             <label>选择 jar 包（可多选）</label>
             <input type="file" id="t-jarFiles" accept=".jar" multiple style="width:100%">
-            <div class="hint">点「保存并上传文件」时才会把这些 jar 上传到本配置（不重启）；只点「保存」不会上传，也不会部署。要部署请用卡片上的「一键发布」。</div>
+            <div class="hint">点「保存并上传文件」才上传（不重启）；部署用卡片「一键发布」</div>
           </div>
           <div class="field full custom-only">
             <label>已上传的 jar 包</label>
             <div class="jar-chip-list" id="t-jarNameList"></div>
-            <div class="hint">由上传的 jar 文件自动识别（保持原文件名，不会重命名）；发布时这些 jar 会一起上传更新，也是启停识别 / 备份 / 回滚的依据。如需剔除某个 jar，点标签上的 ×。</div>
+            <div class="hint">发布时一起更新；点标签上的 × 剔除</div>
           </div>
           <!-- 自定义启动命令：默认部署 / 自定义部署都可用 -->
           <div class="field full">
             <label>自定义启动命令</label>
             <textarea id="t-startCommand" rows="4" spellcheck="false" placeholder="留空则使用默认命令：nohup java -jar <jar名> >> <info 日志文件> 2>&1 &amp;"></textarea>
-            <div class="hint">
-              选填，默认部署与自定义部署都生效：填写后<strong>完全覆盖</strong>默认启动命令——不会自动 cd 到 jar 包目录、也不会校验 jar 是否存在，按命令原文执行。
-              如需在 jar 包目录下启动，请自行写 <code>cd {remoteDir} &amp;&amp; …</code>。
-              支持占位符：{remoteDir} {confDir} {jarName} {jarPath} {jars} {logFile}（等同 info 日志） {infoLogFile} {errorLogFile} {pidFile} {javaCmd} {jvmOpts} {appArgs} {backupDir}，其中 {jars} 会展开为全部 jar 包的完整路径。
-            </div>
+            <div class="hint">选填，<strong>完全覆盖</strong>默认命令（不自动 cd、不校验 jar）。占位符：{remoteDir} {confDir} {jarName} {jars} {logFile} {jvmOpts} {appArgs} 等</div>
           </div>
           <div class="field full default-only">
             <label>本机路径发布</label>
@@ -541,14 +536,14 @@
               <label class="check"><input type="checkbox" id="t-restartLocal" checked> 发布后重启</label>
               <button id="btnTargetDeployLocal">用本机路径发布</button>
             </div>
-            <div class="hint">保存配置后可直接用本机已有的 jar 发布到该配置的目录（适合本地 Maven 打包后推送），点「浏览…」可在弹窗中选择文件</div>
+            <div class="hint">保存后可直接用本机 jar 发布，适合本地打包后推送</div>
           </div>
           <div class="field full default-only">
             <label>选择 jar 文件上传</label>
             <div class="row">
               <input type="file" id="t-jarFile" accept=".jar" style="flex:1">
             </div>
-            <div class="hint">点「保存并上传文件」时才会把所选 jar 上传到本配置（文件名回填到「jar 包名称」，不重启）；只点「保存」不会上传，也不会部署。要完整发布请用卡片上的「一键发布」。</div>
+            <div class="hint">点「保存并上传文件」才上传（不重启）；部署用卡片「一键发布」</div>
           </div>
           <div class="field full">
             <label>启动命令预览</label>
@@ -556,7 +551,7 @@
               <button type="button" class="cmd-copy" id="btnCopyStartCmd" title="复制启动命令">复制</button>
               <pre id="startCmdText" class="cmd-preview"></pre>
             </div>
-            <div class="hint">随上方字段实时生成（未填自定义启动命令时，实际启动会先 cd 到 jar 包目录）。保存后重启应用即使用此命令；<span style="color:var(--danger)">尖括号 &lt;…&gt; 表示该项尚未填写</span>。</div>
+            <div class="hint">随上方字段实时生成；<span style="color:var(--danger)">尖括号 &lt;…&gt; 表示未填写</span></div>
           </div>
         </div>
       </div>
@@ -571,27 +566,21 @@
               <input type="text" class="grow" id="t-frontendPath" placeholder="如 /Users/me/project/dist 或 /opt/build/web（可留空）">
               <button type="button" id="btnBrowseFrontendPath" title="弹窗浏览选择本机目录">浏览…</button>
             </div>
-            <div class="hint"><b>选填</b>。填了就从本机这个目录（或打包产物）取文件推送；不填则改用手动上传 zip（下一栏），此时「一键发布」会提示先填路径或改用上传</div>
+            <div class="hint">填了则推送该目录；不填则用下方「上传压缩包」</div>
           </div>
           <div class="field full">
-            <label>部署子目录</label>
-            <input type="text" id="t-frontendFolder" placeholder="如 web；留空则取本机发布路径末级目录名 / 压缩包文件名">
-            <div class="hint">静态资源最终落在「发布目录/该名字」。手动上传 <code>dist.zip</code> 时会自动记成 <code>dist</code>，之后的备份 / 清空 / 回滚都用这个目录</div>
-          </div>
-          <div class="field full">
-            <label>手动上传压缩包（zip / 7z）</label>
+            <label>手动上传压缩包</label>
             <div class="row">
               <input type="file" id="t-frontendZip" accept=".zip,.7z,application/zip,application/x-7z-compressed" style="flex:1">
               <button type="button" id="btnUploadFrontendZip" title="把选中的压缩包直接上传到服务器并自动解压到发布目录">上传并解压</button>
             </div>
-            <div class="hint">不用本机目录，直接传构建产物：会先备份当前版本、按「更新方式」决定是否清空，再以「部署子目录」为名（未填则取压缩包文件名，如 dist.zip / dist.7z → dist）上传并自动解压到「发布目录/该名字」，最后删掉压缩包。支持 zip 与 7z（7z 需服务器安装 p7zip）；格式按文件内容识别，Windows 选择器把 dist.7z 存成 dist.7z.zip 也能正确处理。压缩包内是「一个目录 + 文件」或「直接就是文件」都能自动识别。需先点「保存」再上传。</div>
+            <div class="hint">先点「保存」再上传；自动备份、解压到「发布目录/子目录」并删除压缩包。支持 zip</div>
           </div>
             <div class="field full">
-            <label>压缩成 zip 后上传</label>
-            <label class="check">
-              <input type="checkbox" id="t-zip"> 压缩成 zip 后上传（勾选后自动填充解压命令）
+            <label class="check-line">
+              <input type="checkbox" id="t-zip">
+              <span class="sw-text">上传zip<span class="hint inline">勾选后自动解压</span></span>
             </label>
-            <div class="hint">勾选则把本机发布路径打成 zip 上传，发布后执行命令会自动填为在目标服务器解压到发布目录根目录的命令</div>
           </div>
           <div class="field full">
             <label>更新方式</label>
@@ -599,15 +588,15 @@
               <label class="check"><input type="radio" name="t-deploy-mode" id="t-deploy-mode-overwrite" value="overwrite" checked> 覆盖更新</label>
               <label class="check"><input type="radio" name="t-deploy-mode" id="t-deploy-mode-clean" value="clean"> 清空后更新</label>
             </div>
-            <div class="hint">覆盖更新：同名文件被新版本覆盖，旧目录中已删除的文件会残留；清空后更新：先删除「发布目录/部署子目录」整个目录再重建，得到干净目录（没填部署子目录时跳过清空）</div>
+            <div class="hint">覆盖：只覆盖同名文件；清空：先删整个子目录再重建</div>
           </div>
           <div class="field full">
-            <div class="hint">发布前会自动把当前发布目录打包成 tar.gz 备份（无需开关）：未填备份目录时就在发布目录下生成「dist.时间戳.tar.gz」（与 dist 同级，不再自动建 backup 子目录）；历史备份不自动删除，可在「历史版本」页手动清理</div>
+            <div class="hint">发布前自动打包 tar.gz 备份；历史备份可在「历史版本」页清理</div>
           </div>
           <div class="field full">
             <label>发布后执行命令</label>
             <input type="text" id="t-frontendPostCmd" placeholder="可选，如 cp -r ./* /usr/share/nginx/html/">
-            <div class="hint">文件推送完成后在目标服务器上执行的命令（如复制到 nginx 目录、解压、构建等）</div>
+            <div class="hint">文件推送完成后在服务器执行，如复制到 nginx 目录</div>
           </div>
         </div>
       </div>
@@ -715,8 +704,10 @@
         <div class="hint">在「安装目录」下创建同名软链接（如 /usr/local/java/jdk8 → 解压目录），多版本切换时只需改这个链接</div>
       </div>
       <div class="field full">
-        <label class="check"><input type="checkbox" id="jdkConfigureEnv" checked> 配置全局环境变量（写入 /etc/profile.d/deploy-jdk.sh）</label>
-        <div class="hint">写入 JAVA_HOME 与 PATH，新开 shell 即可用 java / javac（需 root 权限，若当前账号无权写 /etc 请开启 su 切换 root）</div>
+        <label class="check-line">
+          <input type="checkbox" id="jdkConfigureEnv" checked>
+          <span class="sw-text">配置全局环境变量<span class="hint inline">写入 JAVA_HOME / PATH 到 /etc/profile.d（需 root）</span></span>
+        </label>
       </div>
     </div>
     <div class="modal-foot">
@@ -933,6 +924,6 @@
   </div>
 </div>
 
-<script src="js/app.js?v=34"></script>
+<script src="js/app.js?v=35"></script>
 </body>
 </html>

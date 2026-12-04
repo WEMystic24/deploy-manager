@@ -349,6 +349,33 @@ public class ServerConfigStore {
         return target.toSafe();
     }
 
+    /**
+     * 拖拽排序：按给定的 id 顺序重排内存缓存（LinkedHashMap 顺序即列表顺序）。
+     * 未出现在 ids 里的配置保持原有相对顺序排在末尾，避免遗漏导致配置“消失”。
+     */
+    public void reorder(List<String> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return;
+        }
+        synchronized (cache) {
+            Map<String, ServerConfig> reordered = new LinkedHashMap<String, ServerConfig>();
+            for (String id : ids) {
+                ServerConfig c = cache.get(id);
+                if (c != null) {
+                    reordered.put(id, c);
+                }
+            }
+            for (Map.Entry<String, ServerConfig> e : cache.entrySet()) {
+                if (!reordered.containsKey(e.getKey())) {
+                    reordered.put(e.getKey(), e.getValue());
+                }
+            }
+            cache.clear();
+            cache.putAll(reordered);
+        }
+        persist();
+    }
+
     /** 删除某文件夹：把属于该文件夹的服务器置为「未分组」 */
     public void clearGroup(String name) {
         boolean changed = false;

@@ -11,6 +11,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -123,6 +124,26 @@ public class ServerController {
             return R.ok(saved);
         } catch (Exception e) {
             operationLogService.record(null, "SERVER_GROUP", false, System.currentTimeMillis() - begin, e.getMessage());
+            throw e;
+        }
+    }
+
+    /**
+     * 服务器拖拽排序：入参 { "ids": [ "id1", "id2", ... ] }，
+     * 按数组顺序重排（未列出的保持原相对顺序置后）。
+     * 注意：路径是字面量 /reorder，优先于 /{id} 匹配，不会被当作服务器 id。
+     */
+    @RequestMapping(value = "/reorder", method = {RequestMethod.PUT, RequestMethod.POST})
+    public R<Void> reorder(@RequestBody Map<String, List<String>> body) {
+        List<String> ids = body == null ? null : body.get("ids");
+        long begin = System.currentTimeMillis();
+        try {
+            store.reorder(ids);
+            operationLogService.record(null, "SERVER_REORDER", true, System.currentTimeMillis() - begin,
+                    (ids == null ? 0 : ids.size()) + " 台");
+            return R.ok();
+        } catch (Exception e) {
+            operationLogService.record(null, "SERVER_REORDER", false, System.currentTimeMillis() - begin, e.getMessage());
             throw e;
         }
     }
