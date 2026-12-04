@@ -202,7 +202,7 @@
     if (tip && isKey) {
       tip.textContent = '私钥登录不适用';
     } else if (tip) {
-      tip.textContent = '连接时弹窗输入';
+      tip.textContent = '连接时弹窗输入，在密码后拼接';
     }
   }
 
@@ -589,7 +589,6 @@
     var li = document.createElement('li');
     li.className = current && current.id === s.id ? 'active' : '';
     li.draggable = true;
-    li.title = '拖拽到左侧文件夹可重新归类';
     var delBtn = '<button class=\'del-x\' title=\'删除服务器\' data-del=\'' + s.id + '\'>&times;</button>';
     var cloneBtn = '<button class=\'clone-x\' title=\'复制服务器及其全部发布配置\' data-clone=\'' + s.id + '\'>复制</button>';
     var deployBadge = '<span class="svr-deploy-badge" id="svrDeployBadge-' + s.id + '" style="display:none"></span>';
@@ -657,6 +656,50 @@
     };
     return li;
   }
+
+  // ---------- 服务器名称超长：悬停满 1 秒弹出全称提示 ----------
+  (function () {
+    var tip = null, tipTimer = null, tipEl = null;
+
+    function ensureTip() {
+      if (!tip) {
+        tip = document.createElement('div');
+        tip.className = 'name-tip';
+        document.body.appendChild(tip);
+      }
+      return tip;
+    }
+
+    function enter(el) {
+      leave();
+      tipEl = el;
+      if (el.scrollWidth - el.clientWidth <= 2) { return; } // 未截断，无需处理
+      tipTimer = window.setTimeout(function () {
+        var t = ensureTip();
+        t.textContent = el.textContent;
+        var r = el.getBoundingClientRect();
+        t.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 370)) + 'px';
+        t.style.top = (r.top - 32) + 'px';
+        t.classList.add('show');
+      }, 1000);
+    }
+
+    function leave() {
+      if (tipTimer) { window.clearTimeout(tipTimer); tipTimer = null; }
+      tipEl = null;
+      if (tip) { tip.classList.remove('show'); }
+    }
+
+    var list = $('serverList');
+    if (list) {
+      list.addEventListener('mouseover', function (e) {
+        var el = e.target && e.target.closest ? e.target.closest('.nm') : null;
+        if (el && el !== tipEl) { enter(el); }
+        else if (!el && tipEl) { leave(); }
+      });
+      list.addEventListener('mouseleave', leave);
+    }
+  })();
 
   // ------------------------------------------------------------ 服务器文件夹（分组）管理
 

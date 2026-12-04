@@ -233,6 +233,30 @@ header.topbar .sub {
   white-space: nowrap;
 }
 
+/* 超长服务器名称：悬停满 1 秒后弹出的全称提示气泡 */
+.name-tip {
+  position: fixed;
+  z-index: 1000;
+  max-width: 360px;
+  padding: 5px 9px;
+  background: #1e293b;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.name-tip.show {
+  opacity: 1;
+}
+
 #serverList .del-x {
   margin-left: auto;
   border: none;
