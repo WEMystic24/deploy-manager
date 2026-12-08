@@ -22,6 +22,8 @@
   var statusReqSeq = 0;          // 批量状态请求序号，避免切换服务器后旧响应覆盖新状态
   var statusReqBusy = false;     // 批量状态请求是否在途（服务器不可达时一次要等连接超时，避免叠请求）
   var statusReqServerId = '';    // 在途请求属于哪台服务器（换服务器时允许立即发起新请求）
+  var serverUiState = {};        // 每台服务器的界面快照 serverId -> {targetId,tab,log,cmd,result,sftp...}，切回来时恢复
+  var preferredTargetId = null;  // select() 从快照带入的发布配置 id，loadTargets 优先恢复它（用一次即清空）
 
   // ------------------------------------------------------------ 基础工具
 
@@ -775,7 +777,7 @@
         delete expandedFolders[name];
         var curDeleted = !!(current && victims.some(function (s) { return s.id === current.id; }));
         if (curDeleted) {
-          victims.forEach(function (s) { delete serverDeployState[s.id]; });
+          victims.forEach(function (s) { delete serverDeployState[s.id]; delete serverUiState[s.id]; });
           current = null;
           currentTarget = null;
           rememberId(LAST_SERVER_KEY, '');
@@ -794,6 +796,17 @@
    * 用户主动选中时则展开其所在文件夹，避免出现「选中了但看不到」。
    */
   function select(id, keepCollapsed) {
+    // 点的就是当前这台：不重建任何内容（日志 / 终端 / 结果都保持原样），只刷新树与头部
+    if (current && current.id === id) {
+      renderServerList();
+      renderPanel();
+      return;
+    }
+    // 离开旧服务器前先存一份界面快照：切回来时恢复页签 / 发布配置 / 日志 / 终端 / 结果 / SFTP，
+    // 便于两台服务器对着排查，不用每次重新切页签、重新查日志、重新 cd 回目录
+    if (current && current.id !== id) {
+      saveServerUi(current.id);
+    }
     current = servers.filter(function (s) {
       return s.id === id;
     })[0] || null;
@@ -808,26 +821,44 @@
     renderServerList();
     renderPanel();
     if (current) {
-      // 如果该服务器有发布进度（含并行发布中的），点击服务器直接展示该台的进度；否则清空结果区
+      var snap = serverUiState[current.id];
+      // 页签 / 日志 / 历史版本 / 操作记录：先切回上次的页签（没有快照时沿用当前页签），再按快照回填内容
+      switchTab((snap && snap.tab) || currentTabName(), { noLoad: true });
+      restoreBackupPane(snap);
+      // 切换服务器时停掉上一个配置的日志自动刷新（按快照需要再打开）
+      stopAutoLog();
+      restoreLogArea(snap);
+      // 终端：有快照就恢复历史 / 输入框 / 当前目录 / 执行身份（服务端按服务器保存 cwd，不必重置）；
+      // 没有快照（首次进入 / 刷新过页面）才重置，并让服务端忘掉 cwd，保证提示符与实际执行目录一致
+      if (snap && snap.cmd) {
+        restoreCmdArea(snap.cmd);
+      } else {
+        resetCmdTerminal();
+        post('/api/servers/' + current.id + '/exec/reset').catch(function () { /* 忽略 */ });
+      }
+      // SFTP 面板：上次是展开的，切回来也展开并回到原目录
+      restoreSftpArea(snap);
+      // 结果区：该服务器还有发布进度（含并行发布中的）就展示进度（会切到执行结果页签），否则恢复上次结果
       if (serverDeployState[current.id]) {
         renderServerProgressPanel(current.id);
+      } else if (snap && snap.result) {
+        restoreResultArea(snap.result);
       } else {
-        $('stepList').innerHTML = '';
-        $('resultEmpty').style.display = 'block';
-        $('overallBarWrap').style.display = 'none';
-        $('resultBanner').style.display = 'none';
-        $('seqStatus').style.display = 'none';
+        resetResultArea();
       }
-      $('logOutput').textContent = '点击「查询」查看远程日志尾部';
-      // 切换服务器时停掉上一个配置的日志自动刷新
-      stopAutoLog();
-      // SFTP 文件浏览默认收起，点击「SFTP 传输」按钮才展开（见 toggleSftp）
-      // 切换服务器时重置终端：清空历史与本地目录，并通知服务端重置 cwd
-      resetCmdTerminal();
-      post('/api/servers/' + current.id + '/exec/reset').catch(function () { /* 忽略 */ });
-      // 加载该服务器的发布配置并选中第一个，随后刷新状态
+      // 加载该服务器的发布配置（优先恢复切换前选中的那个），随后刷新状态
+      preferredTargetId = snap && snap.targetId ? snap.targetId : null;
       loadTargets(current.id, false).then(function () {
         if (currentTarget) {
+          var logSnap = snap && snap.log;
+          // 日志内容属于某个发布配置：当前配置与快照不一致时不要拿旧日志冒充
+          if (logSnap && logSnap.targetId && logSnap.targetId !== currentTarget.id) {
+            resetLogArea('点击「查询」查看远程日志尾部');
+          }
+          if (logSnap && logSnap.auto && logSnap.targetId === currentTarget.id
+              && currentTabName() === 'log') {
+            startAutoLog();
+          }
           refreshStatus();
         } else {
           $('statusCards').innerHTML = '<div class="stat"><div class="k">状态</div>'
@@ -840,6 +871,199 @@
       currentTarget = null;
       targetStates = {};
       renderTargets();
+    }
+  }
+
+  // ------------------------------------------------ 每台服务器的界面状态（切换时保存 / 恢复）
+
+  /** 当前激活的页签名：result / log / backup / oplog / cmd */
+  function currentTabName() {
+    var btn = document.querySelector('.tabbar button.active');
+    return btn ? btn.getAttribute('data-tab') : 'result';
+  }
+
+  /**
+   * 保存某台服务器的界面快照。
+   * 只快照「展示型」内容（页签、选中的发布配置、日志文本、终端块与输入框、结果步骤、SFTP 目录），
+   * 不缓存连接与进程状态，切回来仍会重新查询运行状态。
+   */
+  function saveServerUi(serverId) {
+    if (!serverId) { return; }
+    // 离开时把还在跟踪的持续输出命令停掉：元素马上脱离文档，继续收流没意义也解不了
+    stopActiveStreams();
+    var logOut = $('logOutput');
+    var cmdOut = $('cmdOutput');
+    var banner = $('resultBanner');
+    var seq = $('seqStatus');
+    var panel = $('sftpPanel');
+    serverUiState[serverId] = {
+      targetId: currentTarget ? currentTarget.id : '',
+      tab: currentTabName(),
+      log: {
+        type: logType,
+        targetId: currentTarget ? currentTarget.id : '',
+        lines: $('logLines').value,
+        keyword: $('logKeyword').value,
+        text: logOut ? logOut.textContent : '',
+        scroll: logOut ? logOut.scrollTop : 0,
+        auto: !!($('autoLog') && $('autoLog').checked)
+      },
+      cmd: {
+        blocks: $('cmdBlocks').innerHTML,
+        input: $('cmdInput').value,
+        cwd: cmdCwd,
+        user: cmdUser,
+        elevated: cmdElevated,
+        scroll: cmdOut ? cmdOut.scrollTop : 0
+      },
+      result: {
+        steps: $('stepList').innerHTML,
+        emptyShow: $('resultEmpty').style.display,
+        bannerHtml: banner.innerHTML,
+        bannerClass: banner.className,
+        bannerShow: banner.style.display,
+        overallShow: $('overallBarWrap').style.display,
+        overallWidth: $('overallBar').style.width,
+        overallText: $('overallText').textContent,
+        seqHtml: seq.innerHTML,
+        seqClass: seq.className,
+        seqShow: seq.style.display
+      },
+      backupBody: $('backupBody').innerHTML,
+      opLogBody: $('opLogBody').innerHTML,
+      sftpOpen: !!(panel.style.display && panel.style.display !== 'none'),
+      sftpPath: sftpCurrentPath
+    };
+  }
+
+  function resetResultArea() {
+    $('stepList').innerHTML = '';
+    $('resultEmpty').style.display = 'block';
+    $('overallBarWrap').style.display = 'none';
+    $('resultBanner').style.display = 'none';
+    $('seqStatus').style.display = 'none';
+  }
+
+  function restoreResultArea(r) {
+    $('stepList').innerHTML = r.steps || '';
+    $('resultEmpty').style.display = r.emptyShow || 'none';
+    var banner = $('resultBanner');
+    banner.innerHTML = r.bannerHtml || '';
+    banner.className = r.bannerClass || 'result-banner';
+    banner.style.display = r.bannerShow || 'none';
+    $('overallBarWrap').style.display = r.overallShow || 'none';
+    $('overallBar').style.width = r.overallWidth || '0%';
+    $('overallText').textContent = r.overallText || '';
+    var seq = $('seqStatus');
+    seq.innerHTML = r.seqHtml || '';
+    seq.className = r.seqClass || 'seq-status';
+    seq.style.display = r.seqShow || 'none';
+  }
+
+  /** 历史版本 / 操作记录两页签的表格内容（行里的按钮需要重新绑事件） */
+  function restoreBackupPane(snap) {
+    if (!snap) { return; }
+    if (typeof snap.backupBody === 'string') {
+      $('backupBody').innerHTML = snap.backupBody;
+      bindBackupRows();
+    }
+    if (typeof snap.opLogBody === 'string') {
+      $('opLogBody').innerHTML = snap.opLogBody;
+    }
+  }
+
+  /** 日志区：类型 / 行数 / 关键词 / 内容一起恢复，避免切回来只看到一句提示 */
+  function restoreLogArea(snap) {
+    if (!snap || !snap.log) {
+      resetLogArea('点击「查询」查看远程日志尾部');
+      return;
+    }
+    var lg = snap.log;
+    logType = lg.type === 'error' ? 'error' : 'info';
+    Array.prototype.forEach.call(document.querySelectorAll('#logTypeSwitch button'), function (b) {
+      b.classList.toggle('active', b.getAttribute('data-logtype') === logType);
+    });
+    if (lg.lines) { $('logLines').value = lg.lines; }
+    $('logKeyword').value = lg.keyword || '';
+    var out = $('logOutput');
+    out.textContent = lg.text || '点击「查询」查看远程日志尾部';
+    updateLogPathHint();
+    // 内容填好后再恢复滚动位置（用 rAF 等一帧，确保布局已完成）
+    var top = lg.scroll;
+    if (top) {
+      setTimeout(function () { out.scrollTop = top; }, 0);
+    } else {
+      out.scrollTop = 0;
+    }
+  }
+
+  function resetLogArea(text) {
+    $('logOutput').textContent = text || '点击「查询」查看远程日志尾部';
+  }
+
+  /** 终端区：块内容 / 输入框草稿 / 当前目录 / 执行身份 */
+  function restoreCmdArea(c) {
+    cmdCwd = c.cwd || '';
+    // 恢复前的身份以快照为准；服务器已清掉 su 密码（提权不可用）时退回登录账号，避免提示符骗人
+    cmdElevated = !!c.elevated && canSu();
+    cmdUser = (cmdElevated || canSu()) ? (c.user || initialCmdUser()) : initialCmdUser();
+    $('cmdBlocks').innerHTML = c.blocks || '';
+    // innerHTML 恢复会丢事件：先摘掉已经失效的「停止」按钮，再把还标着「执行中」的块
+    //（切换时被中断的流式命令）改成明确说明，避免一直转圈
+    Array.prototype.forEach.call($('cmdBlocks').querySelectorAll('.cmd-stop-btn'), function (b) {
+      b.parentNode.removeChild(b);
+    });
+    Array.prototype.forEach.call($('cmdBlocks').querySelectorAll('.cmd-out.running'), function (el) {
+      el.className = 'cmd-out';
+      el.textContent = '（切换服务器时中断，输出不再刷新）';
+    });
+    $('cmdInput').value = c.input || '';
+    hideCmdComplete();
+    cmdHistIdx = -1;
+    cmdHistDraft = '';
+    renderCmdIdentity();
+    updateCmdCwd();
+    updateCmdPrompt();
+    updateCmdUser();
+    var out = $('cmdOutput');
+    var top = c.scroll;
+    if (top) {
+      setTimeout(function () { out.scrollTop = top; }, 0);
+    } else {
+      out.scrollTop = out.scrollHeight;
+    }
+  }
+
+  /** 打开日志自动刷新（恢复快照时用，不立即查一次，等定时器到点拉） */
+  function startAutoLog() {
+    var cb = $('autoLog');
+    if (!cb) { return; }
+    cb.checked = true;
+    if (autoLogTimer) {
+      clearInterval(autoLogTimer);
+      autoLogTimer = null;
+    }
+    autoLogTimer = setInterval(function () {
+      var now = $('autoLog');
+      if (!now || !now.checked) {
+        stopAutoLog();
+        return;
+      }
+      loadLog();
+    }, 5000);
+  }
+
+  /** SFTP 面板：上次展开着就展开并回到原目录，否则收起 */
+  function restoreSftpArea(snap) {
+    var panel = $('sftpPanel');
+    if (!panel) { return; }
+    if (snap && snap.sftpOpen) {
+      panel.style.display = 'flex';
+      sftpCurrentPath = snap.sftpPath || '';
+      loadSftp(sftpCurrentPath);
+    } else {
+      panel.style.display = 'none';
+      sftpCurrentPath = '';
     }
   }
 
@@ -876,12 +1100,15 @@
         var found = targets.filter(function (t) { return t.id === currentTarget.id; })[0];
         currentTarget = found || targets[0] || null;
       } else {
-        // 没指定要保留的目标时，优先回到上次选中的那个（同一台服务器内），否则取第一个
+        // 没指定要保留的目标时：优先恢复「切换服务器前选中的那个」，其次回到本机上次选中的，否则取第一个
+        var want = preferredTargetId;
+        preferredTargetId = null;
+        var wanted = want && targets.filter(function (t) { return t.id === want; })[0];
         var remembered = rememberedId(LAST_TARGET_KEY);
         var rememberedTarget = remembered && targets.filter(function (t) {
           return t.id === remembered;
         })[0];
-        currentTarget = rememberedTarget || targets[0] || null;
+        currentTarget = wanted || rememberedTarget || targets[0] || null;
       }
       if (currentTarget) {
         rememberId(LAST_TARGET_KEY, currentTarget.id);
@@ -3552,29 +3779,34 @@
         return '<tr><td>' + escapeHtml(b.name) + '</td><td>' + escapeHtml(b.size) + '</td><td>'
           + escapeHtml(b.time) + '</td><td><button data-rollback="' + escapeHtml(b.name) + '">回滚</button></td></tr>';
       }).join('');
-      Array.prototype.forEach.call(body.querySelectorAll('button[data-rollback]'), function (b) {
-        b.onclick = function () {
-          var name = b.getAttribute('data-rollback');
-          var isFe = currentTarget.type === 'frontend';
-          if (!confirm(isFe
-              ? '确定用 ' + name + ' 恢复「' + (currentTarget.name || '') + '」的发布目录吗？'
-              : '确定把 ' + name + ' 回滚为当前运行包并重启吗？')) {
-            return;
-          }
-          busy(b, true);
-          runTask('/api/apps/' + currentTarget.id + '/rollback?name=' + encodeURIComponent(name)
-            + '&restart=' + (isFe ? 'false' : 'true'), { method: 'POST' })
-            .then(function () { busy(b, false); })
-            .catch(function (e) {
-              toast(e && e.message || '回滚失败', 'err');
-              busy(b, false);
-            });
-        };
-      });
+      bindBackupRows();
     }).catch(function (e) {
       toast(e.message, 'err');
     }).then(function () {
       busy(btn, false);
+    });
+  }
+
+  /** 给历史版本表格里的「回滚」按钮绑事件（列表重建 / 快照恢复后都要重新绑，innerHTML 会丢监听） */
+  function bindBackupRows() {
+    Array.prototype.forEach.call($('backupBody').querySelectorAll('button[data-rollback]'), function (b) {
+      b.onclick = function () {
+        var name = b.getAttribute('data-rollback');
+        var isFe = currentTarget && currentTarget.type === 'frontend';
+        if (!confirm(isFe
+            ? '确定用 ' + name + ' 恢复「' + (currentTarget.name || '') + '」的发布目录吗？'
+            : '确定把 ' + name + ' 回滚为当前运行包并重启吗？')) {
+          return;
+        }
+        busy(b, true);
+        runTask('/api/apps/' + currentTarget.id + '/rollback?name=' + encodeURIComponent(name)
+          + '&restart=' + (isFe ? 'false' : 'true'), { method: 'POST' })
+          .then(function () { busy(b, false); })
+          .catch(function (e) {
+            toast(e && e.message || '回滚失败', 'err');
+            busy(b, false);
+          });
+      };
     });
   }
 
@@ -3763,6 +3995,7 @@
     }
     request('/api/servers/' + server.id, { method: 'DELETE' }).then(function () {
       toast('已删除', 'ok');
+      delete serverUiState[server.id];
       if (current && current.id === server.id) {
         current = null;
         targets = [];
@@ -4520,6 +4753,8 @@
   var viPath = '';
   var viBlock = null;
   var viDirty = false;
+  /** 正在跟踪的流式命令：sessionId -> {es, sid, close()}，切服务器 / 清空终端时要一起停掉 */
+  var activeStreams = {};
 
   /** 该服务器是否配置了 su 凭据：只要填了 su 密码就能在终端里手动切提权，不要求勾选「默认提权」 */
   function canSu() {
@@ -4793,12 +5028,15 @@
     var es = new EventSource('/api/servers/' + current.id + '/exec/stream?sessionId=' + sid
       + '&command=' + encodeURIComponent(cmd)
       + '&elevated=' + (cmdElevated ? 'true' : 'false'));
+    var sidOwner = current.id;
+    activeStreams[sid] = { es: es, sid: sid, serverId: sidOwner };
     es.addEventListener('out', function (e) {
       el.out.textContent += e.data;
       $('cmdOutput').scrollTop = $('cmdOutput').scrollHeight;
     });
     es.addEventListener('exit', function (e) {
       done = true;
+      delete activeStreams[sid];
       var code = parseInt(e.data, 10);
       var stopped = code < 0;
       el.out.className = 'cmd-out ' + (stopped || code === 0 ? 'ok' : 'err');
@@ -4807,8 +5045,20 @@
       es.close();
     });
     es.onerror = function () {
+      delete activeStreams[sid];
       es.close();
     };
+  }
+
+  /** 停掉所有在跟踪的流式命令（切服务器 / 清空终端）：关流并通知服务端结束进程 */
+  function stopActiveStreams() {
+    Object.keys(activeStreams).forEach(function (k) {
+      var s = activeStreams[k];
+      try { s.es.close(); } catch (e) { /* ignore */ }
+      post('/api/servers/' + s.serverId + '/exec/stream/' + s.sid + '/stop')
+        .catch(function () { /* 服务器已断也无所谓，本地已关流 */ });
+      delete activeStreams[k];
+    });
   }
 
   // ------------------------------------------------------------ vi 远程文件编辑
@@ -4988,6 +5238,12 @@
 
   function clearCommand() {
     $('cmdInput').value = '';
+    // 停掉还在跟踪的 tail -f 等命令，并让服务端也忘掉这台服务器的当前目录，
+    // 免得清空后提示符显示 ~、实际命令还在旧目录里跑
+    stopActiveStreams();
+    if (current) {
+      post('/api/servers/' + current.id + '/exec/reset').catch(function () { /* 忽略 */ });
+    }
     resetCmdTerminal();
     $('cmdInput').focus();
   }
@@ -5122,17 +5378,23 @@
 
   // ------------------------------------------------------------ Tab
 
-  function switchTab(tab) {
+  /**
+   * 切换页签。
+   * opts.noLoad 为 true 时只切显示，不自动查询（日志 / 备份 / 操作记录）：
+   * 切换服务器恢复快照时用，避免把刚恢复的内容立刻用一次新查询冲掉。
+   */
+  function switchTab(tab, opts) {
+    var noLoad = !!(opts && opts.noLoad);
     ['result', 'log', 'backup', 'oplog', 'cmd'].forEach(function (t) {
       $('tab-' + t).style.display = t === tab ? 'block' : 'none';
     });
     Array.prototype.forEach.call(document.querySelectorAll('.tabbar button'), function (b) {
       b.classList.toggle('active', b.getAttribute('data-tab') === tab);
     });
-    if (tab === 'backup') {
+    if (tab === 'backup' && !noLoad) {
       loadBackups();
     }
-    if (tab === 'oplog') {
+    if (tab === 'oplog' && !noLoad) {
       loadOpLogs();
     }
     if (tab === 'cmd') {
@@ -5147,7 +5409,7 @@
     if (tab === 'log') {
       // 进入运行日志页签时按当前 info/error 选择自动查询一次，无需再点「查询」
       updateLogPathHint();
-      if (currentTarget) {
+      if (currentTarget && !noLoad) {
         loadLog();
       }
     }
