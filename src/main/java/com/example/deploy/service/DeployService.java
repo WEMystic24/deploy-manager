@@ -350,7 +350,7 @@ public class DeployService {
         // 用户明确选了目录、或按包内文件夹确定了目录时强制写回配置（原来只在配置为空时才记，
         // 导致换了包名 / 换了包内目录也一直用旧目录）
         final DeployTarget t = rememberFrontendFolder(target, folder,
-                ShellUtil.isNotBlank(folderOverride) || ShellUtil.isNotBlank(archiveTop));
+                folderNeedsPersist(target, folder, folderOverride));
         executor.submit(() -> doFrontendDeploy(task, cfg, t, local, folder));
         return task;
     }
@@ -380,7 +380,7 @@ public class DeployService {
         String archiveTop = detectArchive(src) == ArchiveFormat.ZIP ? zipTopLevelDir(src) : null;
         final String folder = frontendFolder(target, src.getName(), folderOverride, archiveTop);
         final DeployTarget t = rememberFrontendFolder(target, folder,
-                ShellUtil.isNotBlank(folderOverride) || ShellUtil.isNotBlank(archiveTop));
+                folderNeedsPersist(target, folder, folderOverride));
         executor.submit(() -> doFrontendDeploy(task, cfg, t, src, folder));
         return task;
     }
@@ -389,9 +389,10 @@ public class DeployService {
      * 前端部署子目录名，按优先级：
      * <ol>
      *   <li>「本机发布路径」末级目录名（站点目录固定，不因上传别的包而改变）；</li>
-     *   <li>{@code folderOverride}：用户在「目录与包名不一致」弹窗里明确选择的目录；</li>
-     *   <li>{@code archiveTop}：压缩包内的唯一顶层文件夹（多台服务器包名不同、内容都是 dist 时靠这个）；</li>
-     *   <li>配置里的部署子目录；</li>
+     *   <li>{@code folderOverride}：用户在弹窗里明确选择的目录；</li>
+     *   <li>配置里的部署子目录 —— <b>站点目录是配置，不随包内目录变化</b>；
+     *       历史遗留的「dist(说明) (1)」这类装饰名会收敛成主体名（dist）；</li>
+     *   <li>{@code archiveTop}：配置里还没有目录时，用压缩包内的唯一顶层文件夹；</li>
      *   <li>本次上传的文件名（dist.zip → dist）；</li>
      *   <li>兜底 app。</li>
      * </ol>
@@ -418,15 +419,20 @@ public class DeployService {
         if (ShellUtil.isNotBlank(folderOverride)) {
             return checkedFolderName(folderOverride);
         }
-        // 压缩包内的唯一顶层文件夹（如 dist）：多台服务器包名不同、内容都是 dist 时靠这个落到同一目录
+        String current = target == null ? null : target.deployFolderName();
+        if (ShellUtil.isNotBlank(current)) {
+            // 配置里的目录优先：包内是 dist/ 还是 dist(1)/，都发到同一个站点目录；
+            // 带「(说明)/(1)/- 副本」装饰的历史值收敛成主体名，避免每换一个包就多一个目录
+            String root = folderRoot(current.trim());
+            if (!root.isEmpty() && !root.equalsIgnoreCase(current.trim()) && isSafeFolderName(root)) {
+                return root;
+            }
+            String cleaned = stripArchiveSuffix(current.trim());
+            return cleaned.isEmpty() ? current.trim() : cleaned;
+        }
+        // 配置里还没有目录（首次上传）：按包内唯一顶层文件夹 → 包名 推导
         if (ShellUtil.isNotBlank(archiveTop) && isSafeFolderName(archiveTop)) {
             return archiveTop.trim();
-        }
-        String fn = target == null ? null : target.deployFolderName();
-        if (ShellUtil.isNotBlank(fn)) {
-            // 兼容旧版本误记的值：上传 dist.7z.zip 时曾把子目录记成 dist.7z，这里纠正成 dist
-            String cleaned = stripArchiveSuffix(fn.trim());
-            return cleaned.isEmpty() ? fn.trim() : cleaned;
         }
         if (ShellUtil.isNotBlank(fileName)) {
             // 去掉上传落盘时加的前缀（分片合并产物 final-xxx.zip、时间戳 xxx-xxx.zip）
@@ -453,6 +459,31 @@ public class DeployService {
             s = s.replaceAll("(?i)\\.(zip|7z|tar\\.gz|tgz|tar)$", "");
         } while (!s.equals(prev));
         return s;
+    }
+
+    /**
+     * 目录名去掉「(说明)」「（说明）」「(1)」「- 副本」这类装饰后的主体名字，
+     * 用来判断「包内目录」与「配置目录」是不是同一个站点：
+     * {@code dist(没有统一身份认证) (1)} → {@code dist}。
+     */
+    private static String folderRoot(String name) {
+        String s = name == null ? "" : name.trim();
+        s = s.replaceAll("\\s*[（(][^）)]*[）)]", "");
+        s = s.replaceAll("(?i)\\s*-\\s*(副本|copy|bak)$", "");
+        s = stripArchiveSuffix(s);
+        return s.trim();
+    }
+
+    /** 本次算出的部署子目录是否需要写回配置（用户手选过，或与配置里的值不同时自愈 / 首次记录） */
+    private static boolean folderNeedsPersist(DeployTarget t, String folder, String folderOverride) {
+        if (ShellUtil.isNotBlank(folderOverride)) {
+            return true;
+        }
+        if (ShellUtil.isBlank(folder)) {
+            return false;
+        }
+        String current = t == null ? null : t.deployFolderName();
+        return ShellUtil.isBlank(current) || !folder.trim().equals(current.trim());
     }
 
     private static boolean hasArchiveSuffix(String name) {
@@ -839,7 +870,20 @@ public class DeployService {
                     log.warn("[发布] 记录 jar 列表失败[{}]: {}", target.getId(), ex.getMessage());
                 }
             }
-            stepDone(task, uploadIdx, true, sourceDesc + " → " + target.getRemoteDir() + "：" + uploadedDetail, t);
+            // 记录「本版本」备份：把本次上传的 jar 复制到备份目录（<jar名>.<TS>），
+            // 历史版本里能看到本次发布的这一版，回退时整组还原这几个 jar
+            String snapTs = "";
+            if (!uploadedNames.isEmpty()) {
+                try {
+                    CommandResult snap = exec(session, config, versionSnapshotScript(target, uploadedNames));
+                    snapTs = shellVar(snap.getOutput(), "SNAPSHOT_TS");
+                    log.info("[发布] 记录本版本备份: {}", ShellUtil.abbreviate(snap.getOutput(), 500));
+                } catch (Exception ex) {
+                    log.warn("[发布] 记录本版本备份失败: {}", ex.getMessage());
+                }
+            }
+            stepDone(task, uploadIdx, true, sourceDesc + " → " + target.getRemoteDir() + "：" + uploadedDetail
+                    + (snapTs.isEmpty() ? "" : "\n已记录本版本备份（备份目录内 *." + snapTs + "），可在「历史版本」整组回退"), t);
 
             // 4. 清理历史备份（保留最近 keep-backup-count 个版本）
             final int cleanIdx = 4;
@@ -1394,25 +1438,58 @@ public class DeployService {
             if ("frontend".equals(target.getType())) {
                 doFrontendRollback(task, session, config, target, backupName);
             } else {
-                // 自定义部署可能包含多个 jar：按备份文件名前缀（<jar名>.<时间戳>）判断要回滚到哪个 jar
-                String restoreTo = target.jarPath();
-                if (target.isCustomDeploy()) {
-                    for (String n : jarNamesOf(target)) {
-                        if (ShellUtil.isNotBlank(n) && backupName.startsWith(n + ".")) {
-                            restoreTo = target.jarPath(n);
-                            break;
-                        }
-                    }
-                }
+                // 后端：备份名带 <jar名>.<时间戳> 时按「版本」整组还原 ——
+                // 一次上传的多个 jar 共用同一时间戳，回退要把这一版的 jar 全部还原，
+                // 而不是只还原点中的那一个（否则多 jar 应用会变成新旧混搭）。
+                String ts = versionStampOf(backupName);
                 t = System.currentTimeMillis();
                 stepStart(task, 1);
-                // 备份可能在配置的备份目录，也可能在 jar 包目录（未配置 / 配置目录不可用时的回退位置）
-                CommandResult cr = exec(session, config, locateBackupCommand(target, backupName)
-                        + "if [ -z \"$BF\" ]; then echo '备份文件不存在: " + backupName + "'; exit 1; fi\n"
-                        + "cp -p \"$BF\" " + ShellUtil.quote(restoreTo) + " && echo ROLLBACK_OK\n");
+                CommandResult cr = exec(session, config, rollbackVersionScript(target, backupName, ts));
                 boolean ok = cr.isSuccess() && cr.getOutput().contains("ROLLBACK_OK");
-                stepDone(task, 1, ok, ok ? backupName + " → " + restoreTo : cr.getOutput(), t);
-                log.info("[回滚] 回滚结果: {}", ok ? "成功" : cr.getOutput());
+                List<String> restored = restoredNames(cr.getOutput());
+                String detail;
+                if (!ok) {
+                    detail = cr.getOutput();
+                } else if (restored.isEmpty()) {
+                    detail = backupName + " → " + target.jarPath();
+                } else {
+                    detail = "已还原 " + restored.size() + " 个 jar：" + joinNames(restored)
+                            + (ts == null ? "" : "（版本 " + ts + "）");
+                }
+                stepDone(task, 1, ok, detail, t);
+                log.info("[回滚] 回滚结果: {}", detail);
+                if (ok && !restored.isEmpty()) {
+                    // 多 jar 配置：删掉这一版里没有的旧 jar（换过包名时旧文件会残留），
+                    // 并把配置的 jar 列表改成这一版，保证状态查询 / 停止 / 日志路径都指向实际文件
+                    if (target.isCustomDeploy()) {
+                        List<String> stale = new ArrayList<String>();
+                        for (String n : jarNamesOf(target)) {
+                            if (ShellUtil.isNotBlank(n) && !restored.contains(n)) {
+                                stale.add(n);
+                            }
+                        }
+                        if (!stale.isEmpty()) {
+                            StringBuilder rm = new StringBuilder();
+                            for (String n : stale) {
+                                rm.append("rm -f ").append(ShellUtil.quote(target.jarPath(n))).append("\n");
+                            }
+                            exec(session, config, rm.toString());
+                            log.info("[回滚] 已移除本版本之外的旧 jar: {}", joinNames(stale));
+                            detail = detail + "\n已移除旧版本残留：" + joinNames(stale);
+                            task.step(1).detail = detail;
+                            task.emitStep(task.step(1));
+                        }
+                    }
+                    try {
+                        targetStore.setJarNames(target.getId(), restored);
+                        DeployTarget latest = targetStore.get(target.getId());
+                        if (latest != null) {
+                            target.setJarNames(latest.getJarNames());
+                        }
+                    } catch (Exception ex) {
+                        log.warn("[回滚] 同步 jar 列表失败[{}]: {}", target.getId(), ex.getMessage());
+                    }
+                }
 
                 if (ok && restart) {
                     doStopSteps(task, session, config, target, 2);
@@ -1492,18 +1569,33 @@ public class DeployService {
         // 再独立复核进程是否真的存活：用与停止脚本一致的 pid 定位命令单独查询，
         // 避免“脚本标记成功但进程已闪退”或“标记被日志噪音干扰”导致的误判。
         String pid = "";
-        try {
-            CommandResult probe = exec(session, config, "PID=$(" + pidCommand(target) + "); if [ -n \"$PID\" ]; then echo \"ALIVE $PID\"; else echo NO_PROCESS; fi");
-            String po = probe.getOutput() == null ? "" : probe.getOutput();
-            if (po.contains("ALIVE")) {
-                pid = po.replace("ALIVE", "").trim();
+        boolean probeError = false;
+        // 复核最多重试 3 次：JVM 启动 / 重启的瞬间可能抓不到，单次查询容易误判
+        for (int attempt = 0; attempt < 3 && pid.isEmpty(); attempt++) {
+            try {
+                CommandResult probe = exec(session, config, "PID=$(" + pidCommand(target) + "); if [ -n \"$PID\" ]; then echo \"ALIVE $PID\"; else echo NO_PROCESS; fi");
+                String po = probe.getOutput() == null ? "" : probe.getOutput();
+                probeError = false;
+                if (po.contains("ALIVE")) {
+                    pid = po.replace("ALIVE", "").trim();
+                }
+            } catch (Exception e) {
+                probeError = true;
+                log.warn("[启动] 进程复核失败（第 {} 次）: {}", attempt + 1, e.getMessage());
             }
-        } catch (Exception e) {
-            log.warn("[启动] 进程复核失败，回退到脚本标记判定: {}", e.getMessage());
+            if (pid.isEmpty() && attempt < 2) {
+                try {
+                    Thread.sleep(1000L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
         }
         boolean alive = !pid.isEmpty();
-        // 最终成功 = 脚本标记成功 且 进程复核确实存活；任一不满足都视为失败
-        boolean ok = markedOk && alive;
+        // 最终成功 = 脚本标记成功 且 进程复核确实存活；复核本身出错（连不上等）时退回脚本标记，
+        // 避免「命令都执行不了」被误判成「进程没起来」
+        boolean ok = markedOk && (alive || probeError);
         String detail;
         // 只要真的会用到日志文件（命令重定向 / 显式配置了 info 日志）就提示具体路径，
         // 否则说明日志去处由自定义命令自行决定
@@ -1948,10 +2040,80 @@ public class DeployService {
                 item.put("time", parts.length > 2 ? parts[2] : "");
                 dedup.put(parts[0], item);
             }
-            return new ArrayList<Map<String, String>>(dedup.values());
+            List<Map<String, String>> flat = new ArrayList<Map<String, String>>(dedup.values());
+            // 后端：同一次发布上传的多个 jar 共用同一个时间戳，聚合成一条「历史版本」，
+            // 前端一列看到的是「N 个 jar：a.jar、b.jar」，回退时整组还原
+            return "frontend".equals(target.getType()) ? flat : groupJarBackups(flat);
         } finally {
             closeQuietly(session);
         }
+    }
+
+    /** 备份文件名里的版本时间戳：<jar名>.<yyyyMMddHHmmss> */
+    private static final Pattern BACKUP_TS = Pattern.compile("^(.*)\\.([0-9]{14})$");
+
+    /** 备份文件名对应的版本时间戳；不是这个格式返回 null */
+    private static String versionStampOf(String backupName) {
+        if (backupName == null) {
+            return null;
+        }
+        Matcher m = BACKUP_TS.matcher(backupName.trim());
+        return m.matches() ? m.group(2) : null;
+    }
+
+    /** 把「<jar名>.<时间戳>」列表按时间戳聚合成历史版本（顺序按首次出现，即最新在前） */
+    private static List<Map<String, String>> groupJarBackups(List<Map<String, String>> flat) {
+        LinkedHashMap<String, List<Map<String, String>>> byTs = new LinkedHashMap<String, List<Map<String, String>>>();
+        for (Map<String, String> it : flat) {
+            String name = it.get("name");
+            Matcher m = BACKUP_TS.matcher(name == null ? "" : name);
+            String key = m.matches() ? m.group(2) : (name == null ? "" : name);
+            List<Map<String, String>> items = byTs.get(key);
+            if (items == null) {
+                items = new ArrayList<Map<String, String>>();
+                byTs.put(key, items);
+            }
+            items.add(it);
+        }
+        List<Map<String, String>> out = new ArrayList<Map<String, String>>();
+        for (Map.Entry<String, List<Map<String, String>>> e : byTs.entrySet()) {
+            List<Map<String, String>> items = e.getValue();
+            long bytes = 0L;
+            List<String> jars = new ArrayList<String>();
+            for (Map<String, String> it : items) {
+                try {
+                    bytes += Long.parseLong(it.get("size") == null ? "0" : it.get("size").trim());
+                } catch (NumberFormatException ignore) {
+                    // 老版本给的是 du -h 的字符串，忽略即可
+                }
+                Matcher m = BACKUP_TS.matcher(it.get("name") == null ? "" : it.get("name"));
+                jars.add(m.matches() ? m.group(1) : it.get("name"));
+            }
+            String firstName = items.get(0).get("name");
+            Map<String, String> row = new LinkedHashMap<String, String>();
+            // name 保持真实文件名：回滚接口按它对上版本时间戳
+            row.put("name", firstName);
+            row.put("size", readableSize(bytes));
+            row.put("time", items.get(0).get("time"));
+            row.put("version", e.getKey());
+            row.put("count", String.valueOf(items.size()));
+            row.put("jars", joinNames(jars));
+            row.put("display", items.size() == 1 ? firstName
+                    : (items.size() + " 个 jar：" + joinNames(jars)));
+            out.add(row);
+        }
+        return out;
+    }
+
+    private static String joinNames(List<String> names) {
+        StringBuilder sb = new StringBuilder();
+        for (String n : names) {
+            if (sb.length() > 0) {
+                sb.append("、");
+            }
+            sb.append(n);
+        }
+        return sb.toString();
     }
 
     /** 连接测试：验证账号密码是否可用，并查看远端 java 版本（服务器级） */
@@ -2157,8 +2319,7 @@ public class DeployService {
         if (useCustom) {
             // 自定义启动命令：占位符已替换，按原样执行（不附加 cd，工作目录为登录用户家目录）
             sb.append(custom.trim()).append("\n");
-            sb.append("sleep ").append(waitSeconds).append("\n");
-            sb.append("PID=$(").append(pidCommand(t)).append(")\n");
+            sb.append(pollPidScript(t, waitSeconds));
             sb.append("if [ -z \"$PID\" ]; then echo 'DEPLOY_START_FAILED 进程未存活'; exit 1; fi\n");
             // 自定义命令不保证是后台操作，$! 不可靠，直接写复核到的真实 PID 供停止脚本使用
             sb.append("echo \"$PID\" > ").append(pidFile).append("\n");
@@ -2169,8 +2330,7 @@ public class DeployService {
                     .append(ShellUtil.trimToEmpty(t.getAppArgs()))
                     .append(" >> ").append(ShellUtil.quote(t.effectiveInfoLogFile())).append(" 2>&1 &\n");
             sb.append("echo $! > ").append(pidFile).append("\n");
-            sb.append("sleep ").append(waitSeconds).append("\n");
-            sb.append("PID=$(").append(pidCommand(t)).append(")\n");
+            sb.append(pollPidScript(t, waitSeconds));
             // 用唯一且稳定的标记表达启动结果，避免应用自身日志里的 FAIL/ERROR 字样被误判为启动失败。
             // 标记单独成行、前缀固定，便于前端/后端精确匹配，不混入应用日志尾部内容。
             sb.append("if [ -z \"$PID\" ]; then echo 'DEPLOY_START_FAILED 进程未存活'; exit 1; fi\n");
@@ -2179,6 +2339,23 @@ public class DeployService {
         if (ShellUtil.isNotBlank(t.getPostStartCmd())) {
             sb.append(t.getPostStartCmd().trim()).append("\n");
         }
+        return sb.toString();
+    }
+
+    /**
+     * 启动后轮询进程是否出现：每秒查一次、最多等 {@code seconds} 秒。
+     * 原来只 sleep 一次再查，应用启动稍慢（或自定义脚本里再起一层）就误判「启动失败」。
+     * 结果写入 shell 变量 PID（空 = 未找到）。
+     */
+    private String pollPidScript(DeployTarget t, int seconds) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("PID=''\ni=0\n");
+        sb.append("while [ $i -lt ").append(seconds).append(" ]; do\n");
+        sb.append("  PID=$(").append(pidCommand(t)).append(")\n");
+        sb.append("  [ -n \"$PID\" ] && break\n");
+        sb.append("  sleep 1\n");
+        sb.append("  i=$((i+1))\n");
+        sb.append("done\n");
         return sb.toString();
     }
 
@@ -2309,18 +2486,7 @@ public class DeployService {
 
         StringBuilder sb = new StringBuilder();
         sb.append("TS=$(date +%Y%m%d%H%M%S)\n");
-        // 备份根目录：配置了就用配置值，否则就是 jar 包目录本身
-        sb.append("BD=").append(ShellUtil.quote(configured ? trimSlash(t.getBackupDir()) : remoteDir)).append("\n");
-        if (configured) {
-            // 指定目录不存在 / 不可写 → 回退到 jar 包目录（上传目录），backup 步骤不因此失败
-            sb.append("if ! mkdir -p \"$BD\" 2>/dev/null || [ ! -w \"$BD\" ]; then\n");
-            sb.append("  echo \"备份目录不可用：$BD，改为在 jar 包目录备份\"\n");
-            sb.append("  BD=").append(ShellUtil.quote(remoteDir)).append("\n");
-            sb.append("  mkdir -p \"$BD\" 2>/dev/null\n");
-            sb.append("fi\n");
-        } else {
-            sb.append("mkdir -p \"$BD\" 2>/dev/null\n");
-        }
+        sb.append(backupDirSetup(t));
         // 配置了备份目录 → conf 也集中放这里（含回退后的 jar 包目录）；未配置 → conf 就地在 conf 目录备份
         if (configured) {
             sb.append("CBD=\"$BD\"\n");
@@ -2328,18 +2494,15 @@ public class DeployService {
             sb.append("CBD=").append(ShellUtil.quote(confDir)).append("\n");
         }
 
-        // 1) 备份旧 jar（自定义部署可能有多个）
+        // 1) 备份旧 jar：发布目录里所有的 *.jar 都备份（不再依赖配置里记过的 jar 名，
+        //    首次使用 / jar 名变化 / 手工放进来的包都能保住旧版本）
         sb.append("CNT=0\n");
-        for (String n : jarNamesOf(t)) {
-            if (ShellUtil.isBlank(n)) {
-                continue;
-            }
-            sb.append("if [ -f ").append(ShellUtil.quote(t.jarPath(n))).append(" ]; then\n");
-            sb.append("  cp -p ").append(ShellUtil.quote(t.jarPath(n)))
-                    .append(" \"$BD/").append(dq(n)).append(".$TS\"")
-                    .append(" && echo \"已备份为 ").append(n).append(".$TS\" && CNT=$((CNT+1))\n");
-            sb.append("fi\n");
-        }
+        sb.append("DIR=").append(ShellUtil.quote(remoteDir)).append("\n");
+        sb.append("for f in \"$DIR\"/*.jar; do\n");
+        sb.append("  [ -f \"$f\" ] || continue\n");
+        sb.append("  b=$(basename \"$f\")\n");
+        sb.append("  cp -p \"$f\" \"$BD/$b.$TS\" && { echo \"已备份为 $b.$TS\"; CNT=$((CNT+1)); }\n");
+        sb.append("done\n");
         sb.append("if [ $CNT -eq 0 ]; then echo '远程暂无旧版本 jar，跳过 jar 备份'; fi\n");
 
         // 2) 备份 conf 目录里的配置文件（跳过 jar 与已带时间戳的历史备份，避免备份套备份）
@@ -2359,6 +2522,110 @@ public class DeployService {
         return sb.toString();
     }
 
+    /**
+     * 备份根目录的 shell 初始化：{@code BD=} 配置的备份目录（未配置即 jar 包目录）；
+     * 配置了但不可写时回退到 jar 包目录，备份步骤不因此失败。
+     */
+    private static String backupDirSetup(DeployTarget t) {
+        String remoteDir = trimSlash(t.getRemoteDir());
+        boolean configured = t.hasConfiguredBackupDir();
+        StringBuilder sb = new StringBuilder();
+        sb.append("BD=").append(ShellUtil.quote(configured ? trimSlash(t.getBackupDir()) : remoteDir)).append("\n");
+        if (configured) {
+            sb.append("if ! mkdir -p \"$BD\" 2>/dev/null || [ ! -w \"$BD\" ]; then\n");
+            sb.append("  echo \"备份目录不可用：$BD，改为在 jar 包目录备份\"\n");
+            sb.append("  BD=").append(ShellUtil.quote(remoteDir)).append("\n");
+            sb.append("  mkdir -p \"$BD\" 2>/dev/null\n");
+            sb.append("fi\n");
+        } else {
+            sb.append("mkdir -p \"$BD\" 2>/dev/null\n");
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 记录「本版本」备份：把本次上传的 jar 复制一份到备份目录，命名 {@code <jar名>.<TS>}
+     * （与旧版本备份同一套规则）。这样历史版本里能直接看到本次发布的包，
+     * 回退时按同一 TS 整组还原这几个 jar，而不是只能回到「上一个版本」。
+     */
+    private String versionSnapshotScript(DeployTarget t, List<String> names) {
+        if (names == null || names.isEmpty()) {
+            return "echo 'SKIP_SNAPSHOT'\n";
+        }
+        StringBuilder sb = new StringBuilder();
+        // 时间戳往后挪 1 秒：发布前备份与本版本记录常常落在同一秒（小 jar 传得快），
+        // 撞上就会把刚备份的旧版本文件覆盖成本版本，必须错开
+        sb.append("TS=$(date -d '+1 second' +%Y%m%d%H%M%S 2>/dev/null || date +%Y%m%d%H%M%S)\n");
+        sb.append(backupDirSetup(t));
+        sb.append("DIR=").append(ShellUtil.quote(trimSlash(t.getRemoteDir()))).append("\n");
+        sb.append("CNT=0\n");
+        for (String n : names) {
+            if (ShellUtil.isBlank(n)) {
+                continue;
+            }
+            String name = dq(n);
+            sb.append("if [ -f \"$DIR/").append(name).append("\" ]; then\n");
+            sb.append("  cp -p \"$DIR/").append(name).append("\" \"$BD/").append(name).append(".$TS\"")
+                    .append(" && { echo \"已记录本版本 ").append(name).append(".$TS\"; CNT=$((CNT+1)); }\n");
+            sb.append("fi\n");
+        }
+        sb.append("if [ $CNT -eq 0 ]; then echo '本版本 jar 未记录（文件不存在）'; fi\n");
+        sb.append("echo \"SNAPSHOT_TS=$TS\"\n");
+        sb.append("echo \"备份存放目录: $BD\"\n");
+        return sb.toString();
+    }
+
+    /**
+     * 按「版本」还原：备份目录里所有 {@code <jar名>.<TS>} 复制回发布目录，逐行输出 {@code RESTORED <jar名>}。
+     * ts 为空（老格式备份）时按备份文件名整体还原。
+     */
+    private String rollbackVersionScript(DeployTarget t, String backupName, String ts) {
+        String dir = ShellUtil.quote(trimSlash(t.getRemoteDir()));
+        StringBuilder sb = new StringBuilder();
+        sb.append("DIR=").append(dir).append("\n");
+        sb.append("TS='").append(ts == null ? "" : ts).append("'\n");
+        sb.append("N=0\n");
+        sb.append("for d in ").append(backupDirListShell(t)).append("; do\n");
+        sb.append("  [ -d \"$d\" ] || continue\n");
+        if (ts == null) {
+            sb.append("  f=\"$d/").append(ShellUtil.quote(backupName)).append("\"\n");
+            sb.append("  if [ -f \"$f\" ]; then cp -p \"$f\" \"$DIR/")
+                    .append(ShellUtil.quote(backupName)).append("\" && { echo \"RESTORED ")
+                    .append(backupName).append("\"; N=$((N+1)); }; fi\n");
+        } else {
+            sb.append("  for f in \"$d\"/*.\"$TS\"; do\n");
+            sb.append("    [ -f \"$f\" ] || continue\n");
+            sb.append("    b=$(basename \"$f\")\n");
+            // 同一时间戳下还有 conf 备份（xxx.yml.<TS>），这里只还原 jar
+            sb.append("    case \"$b\" in *.jar.\"$TS\") ;; *) continue;; esac\n");
+            sb.append("    name=\"${b%.$TS}\"\n");
+            sb.append("    cp -p \"$f\" \"$DIR/$name\" && { echo \"RESTORED $name\"; N=$((N+1)); }\n");
+            sb.append("  done\n");
+        }
+        sb.append("done\n");
+        sb.append("if [ $N -eq 0 ]; then echo '备份文件不存在: ").append(backupName).append("'; exit 1; fi\n");
+        sb.append("echo ROLLBACK_OK\n");
+        return sb.toString();
+    }
+
+    /** 解析回滚脚本输出里的 {@code RESTORED <jar名>} 行 */
+    private static List<String> restoredNames(String output) {
+        List<String> list = new ArrayList<String>();
+        if (output == null) {
+            return list;
+        }
+        for (String line : output.split("\n")) {
+            String s = line.trim();
+            if (s.startsWith("RESTORED ")) {
+                String n = s.substring("RESTORED ".length()).trim();
+                if (!n.isEmpty() && !list.contains(n)) {
+                    list.add(n);
+                }
+            }
+        }
+        return list;
+    }
+
     /** 双引号内的 shell 转义：转义文件名里的 $ ` " \，避免拼接进 \"$BD/<名字>.$TS\" 时被展开 */
     private static String dq(String s) {
         if (s == null) {
@@ -2373,6 +2640,20 @@ public class DeployService {
             sb.append(c);
         }
         return sb.toString();
+    }
+
+    /** 从脚本输出里取出 {@code NAME=value} 这一行的值（没有则返回空串） */
+    private static String shellVar(String output, String name) {
+        if (output == null) {
+            return "";
+        }
+        for (String line : output.split("\n")) {
+            String s = line.trim();
+            if (s.startsWith(name + "=")) {
+                return s.substring(name.length() + 1).trim();
+            }
+        }
+        return "";
     }
 
     /**
@@ -2657,10 +2938,11 @@ public class DeployService {
                     .append(" | tail -n +$((KEEP+1))");
             sb.append(" | while read f; do rm -f \"$f\"; echo \"已清理 $d/$f\"; done )\n");
         } else {
-            // 备份文件名为 <jar名>.<时间戳>，多 jar 时用扩展正则匹配任一 jar 名的前缀
-            sb.append("  ( cd \"$d\" && ls -1t | grep -E ").append(ShellUtil.quote(backupPrefixRegex(t)))
-                    .append(" | tail -n +$((KEEP+1))");
-            sb.append(" | while read f; do rm -f \"$f\"; echo \"已清理 $d/$f\"; done )\n");
+            // 后端按「版本（时间戳）」保留：一次上传多个 jar 时同一版本占多条文件，
+            // 按文件数清理会把 3 个 jar 的一次发布当成 3 个版本，历史很快被清光
+            sb.append("  ( cd \"$d\" && ls -1 | grep -E ").append(ShellUtil.quote(backupPrefixRegex(t)))
+                    .append(" | sed -E 's/.*\\.([0-9]{14})$/\\1/' | sort -r | uniq | tail -n +$((KEEP+1))");            sb.append(" | while read ts; do for f in \"$d\"/*.\"$ts\"; do [ -f \"$f\" ] || continue; ");
+            sb.append("case \"$f\" in *.jar.\"$ts\") rm -f \"$f\"; echo \"已清理 $f\";; esac; done; done )\n");
         }
         sb.append("done\n");
         return sb.toString();
@@ -2674,32 +2956,25 @@ public class DeployService {
             sb.append("  ( cd \"$d\" && ls -1t | grep -E ").append(ShellUtil.quote(frontendBackupRegex(t)))
                     .append(" | head -30 | while read f; do\n");
         } else {
+            // 后端：列出所有 <jar名>.<时间戳>，多 jar 版本会在 Java 侧按时间戳聚合成一条历史版本，
+            // 所以这里多取一些（300 条）避免同一版本的 jar 被截断
             sb.append("  ( cd \"$d\" && ls -1t | grep -E ").append(ShellUtil.quote(backupPrefixRegex(t)))
-                    .append(" | head -30 | while read f; do\n");
+                    .append(" | head -300 | while read f; do\n");
         }
-        sb.append("    echo \"$f|$(du -h \"$f\" 2>/dev/null | awk '{print $1}')|");
+        sb.append("    echo \"$f|$(stat -c %s \"$f\" 2>/dev/null || echo 0)|");
         sb.append("$(date -r \"$f\" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)\"\n");
         sb.append("  done )\n");
         sb.append("done\n");
         return sb.toString();
     }
 
-    /** 备份文件名的匹配正则（形如 ^(a\.jar\.[0-9]{14})$），用于多 jar 场景下列出 / 清理历史备份 */
+    /**
+     * 备份文件名的匹配正则：后端备份统一是 {@code <jar名>.<yyyyMMddHHmmss>}。
+     * 不再按配置里记过的 jar 名枚举 —— 首次使用、jar 名带版本号、手工放进目录的包
+     * 也会被备份，枚举式的正则会把它们漏在历史版本之外。
+     */
     private static String backupPrefixRegex(DeployTarget t) {
-        StringBuilder sb = new StringBuilder("^(");
-        for (String n : jarNamesOf(t)) {
-            if (ShellUtil.isBlank(n)) {
-                continue;
-            }
-            if (sb.length() > 2) {
-                sb.append('|');
-            }
-            sb.append(regexEscape(n)).append("\\.[0-9]{14}");
-        }
-        if (sb.length() == 2) {
-            return "^deploy-target-no-jar";
-        }
-        return sb.append(')').toString();
+        return "^.+\\.jar\\.[0-9]{14}$";
     }
 
     /** 前端备份包名（形如 ^web\.[0-9]{14}\.tar\.gz$），避免把发布根目录里无关的 tar.gz 当成备份清理掉 */
@@ -2810,11 +3085,21 @@ public class DeployService {
         // 目录可能是软链，同时比较逻辑路径与物理路径
         sb.append("DIRP=$(cd \"$DIR\" 2>/dev/null && pwd -P); ");
         sb.append("CAND=$(pgrep -f ").append(nameRe).append(" 2>/dev/null); ");
+        // 兜底：工作目录就在发布目录里的 java 进程（自定义启动命令可能是脚本 / -cp 方式，命令行里没有 jar 名）。
+        // 只看 cwd 落在发布目录内的进程，不会误认其它环境的进程。
+        sb.append("if [ -n \"$DIR\" ]; then ");
+        sb.append("for q in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do ");
+        sb.append("  CWD=$(readlink /proc/$q/cwd 2>/dev/null) || continue; ");
+        sb.append("  case \"$CWD/\" in \"$DIR/\"*|\"$DIRP/\"*) ;; *) continue;; esac; ");
+        sb.append("  CMD=$(tr '\\0' ' ' < /proc/$q/cmdline 2>/dev/null); ");
+        sb.append("  case \"$CMD\" in *java*|*jar*) CAND=\"$CAND $q\";; esac; ");
+        sb.append("done; fi; ");
         sb.append("OUT=''; ");
         sb.append("for q in $CAND; do ");
-        // 排除执行脚本的 shell 自身（其命令行里就带着 jar 名）与本管理服务的进程
+        // 排除执行脚本的 shell 自身（其命令行里就带着 jar 名）与本管理服务的进程；
+        // 读 /proc/<pid>/cmdline 而不是 ps -o args=（不依赖 ps 版本，也不怕命令行被截断）
         sb.append("[ \"$q\" = \"$$\" ] && continue; ");
-        sb.append("CMD=$(ps -o args= -p $q 2>/dev/null); ");
+        sb.append("CMD=$(tr '\\0' ' ' < /proc/$q/cmdline 2>/dev/null); ");
         sb.append("case \"$CMD\" in ''|*pgrep*|*deploy-manager*) continue;; esac; ");
         sb.append("CWD=$(readlink /proc/$q/cwd 2>/dev/null); ");
         // 进程工作目录在发布目录内（含 bin 等子目录）即认为是该环境的进程
@@ -2822,6 +3107,8 @@ public class DeployService {
         sb.append("if [ -n \"$DIR\" ]; then case \"$CWD/\" in \"$DIR/\"*) IN=1;; esac; fi; ");
         sb.append("if [ \"$IN\" = \"0\" ] && [ -n \"$DIRP\" ]; then case \"$CWD/\" in \"$DIRP/\"*) IN=1;; esac; fi; ");
         sb.append("if [ \"$IN\" = \"1\" ]; then OUT=\"$OUT $q\"; continue; fi; ");
+        // 命令行里带本发布目录（绝对路径启动，哪怕 jar 名没登记/被改过）也算
+        sb.append("if [ -n \"$DIR\" ] && echo \"$CMD\" | grep -qF \"$DIR/\"; then OUT=\"$OUT $q\"; continue; fi; ");
         sb.append("if echo \"$CMD\" | grep -qE ").append(pathRe).append("; then OUT=\"$OUT $q\"; fi; ");
         sb.append("done; ");
         sb.append("echo $OUT");

@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
@@ -143,7 +143,7 @@
         <div class="tab-pane" id="tab-backup" style="display:none">
           <div class="row">
             <button id="btnLoadBackup">刷新备份列表</button>
-            <span class="meta" style="color:var(--text-sub);font-size:12px">回滚会把选中的历史包覆盖为当前运行包</span>
+            <span class="meta" style="color:var(--text-sub);font-size:12px">回滚会把这个版本的全部 jar 覆盖回发布目录（一次上传多个 jar 时整组还原）</span>
           </div>
           <table class="list">
             <thead>
@@ -943,6 +943,6 @@
   </div>
 </div>
 
-<script src="js/app.js?v=40"></script>
+<script src="js/app.js?v=42"></script>
 </body>
 </html>

@@ -1783,29 +1783,6 @@
     return t.frontendFolder ? String(t.frontendFolder).trim() : '';
   }
 
-  /**
-   * 由压缩包文件名推导部署子目录（与后端 frontendFolder() 同规则）：
-   * 去掉路径、分片产物前缀（final-）、时间戳前缀，反复去掉 .zip/.7z/.tar.gz 等后缀，
-   * 再把非法字符换成下划线。推不出来时返回空串。
-   */
-  function feDeriveFolder(fileName) {
-    var n = String(fileName || '').replace(/^.*[\\/]/, '');
-    n = n.replace(/^final-/, '').replace(/^\d{14,17}-/, '');
-    var prev;
-    do {
-      prev = n;
-      n = n.replace(/\.(zip|7z|tar\.gz|tgz|tar)$/i, '');
-    } while (n !== prev);
-    n = n.replace(/[\\/:*?"<>|\s]/g, '_').trim();
-    if (!n || n.indexOf('..') >= 0) { return ''; }
-    return n;
-  }
-
-  /** 目录名比较用的归一化键：与 feDeriveFolder 的非法字符替换规则一致 */
-  function folderKey(name) {
-    return String(name || '').trim().replace(/[\\/:*?"<>|\s]/g, '_');
-  }
-
   /** File → 包内顶层文件夹名 的缓存（避免同一文件重复解析） */
   var zipTopCache = (typeof WeakMap === 'function') ? new WeakMap() : null;
 
@@ -2991,62 +2968,27 @@
   }
 
   /**
-   * 前端压缩包：部署子目录确认。
-   * 配置里已有目录、且与本次压缩包名推导出的目录不一致时弹窗二选一：
-   * <ul>
-   *   <li>按本次包名：部署到新目录，并把新目录写回配置（备份 / 历史版本 / 回滚一起切过去）；</li>
-   *   <li>仍用当前：保持配置不变，压缩包内容解压到原目录。</li>
-   * </ul>
-   * 一致或配置里没目录时直接 proceed(null)，由后端按文件名推导。
+   * 前端压缩包：部署子目录确认（现在不再弹框）。
+   * <p>站点目录以配置里的「部署子目录」为准：配置有值就直接用，包内是 dist/ 还是
+   * dist(说明) (1)/ 都发到同一个目录；配置为空（首次上传）时才由后端按「包内唯一顶层文件夹 →
+   * 包名」推导并写回配置。这样换包名、换压缩包内层的命名都不会再多出一个目录。</p>
    */
   function confirmFrontendFolder(target, file, proceed) {
-    // zip 完全按包内结构走：有唯一顶层文件夹（如 dist）后端就用它，没有则用配置里的目录，
-    // 最后才退回包名 —— 包名往往只是下载副本名（xxx (1).zip），不该拿它来决定站点目录，
-    // 所以 zip 一律不弹「按包名 / 仍用当前」的确认框。
+    if (feFolder(target)) {
+      proceed(null);
+      return;
+    }
+    // 首次上传：给个提示说明目录是从哪儿来的，再照常上传
     if (/\.zip$/i.test((file && file.name) || '')) {
       feZipTopFolder(file).then(function (top) {
-        if (top && !target.frontendPath && folderKey(top) !== folderKey(feFolder(target))) {
-          toast('按压缩包内的文件夹「' + top + '」部署，配置的部署子目录已同步', 'ok');
+        if (top) {
+          toast('该配置还没有部署子目录，按压缩包内的文件夹「' + top + '」部署并记入配置', 'ok');
         }
         proceed(null);
       }).catch(function () { proceed(null); });
       return;
     }
-    askFolderByFileName(target, file, proceed);
-  }
-
-  /** 包里没有唯一顶层文件夹（根上直接是文件 / 7z）时，按包名推导并与配置比较，不一致才弹框 */
-  function askFolderByFileName(target, file, proceed) {
-    var derived = feDeriveFolder(file && file.name);
-    var currentFolder = feFolder(target);
-    // 目录名允许带空格等字符（服务器上就是这个名字），比较时把两边按同一规则归一化，避免同名也弹框
-    if (!derived || !currentFolder || folderKey(derived) === folderKey(currentFolder)) {
-      proceed(null);
-      return;
-    }
-    var remote = (target.remoteDir || '发布目录').replace(/\/+$/, '');
-    openChooser({
-      title: '部署子目录和压缩包名不一致',
-      sub: '本次上传「' + (file.name || '') + '」按包名应部署到「' + derived
-        + '」，当前配置的部署子目录是「' + currentFolder + '」。',
-      hint: '选「按本次包名」会把配置里的部署子目录改成新名字，备份 / 历史版本 / 回滚也一起切过去；'
-        + '选「仍用当前」则目录保持不变（旧目录里的文件不会被改动）。',
-      options: [
-        {
-          ico: '📦',
-          title: '按本次包名：' + derived,
-          tag: '推荐',
-          desc: '部署到 ' + remote + '/' + derived + '，并更新配置里的部署子目录',
-          onPick: function () { proceed(derived); }
-        },
-        {
-          ico: '📁',
-          title: '仍用当前：' + currentFolder,
-          desc: '保持配置不变，压缩包内容解压到该目录',
-          onPick: function () { proceed(currentFolder); }
-        }
-      ]
-    });
+    proceed(null);
   }
 
   /**
@@ -4043,12 +3985,18 @@
     getJson('/api/apps/' + currentTarget.id + '/backups').then(function (list) {
       var body = $('backupBody');
       if (!list || list.length === 0) {
-        body.innerHTML = '<tr><td colspan="4" style="color:var(--text-sub)">暂无历史备份（每次发布前自动生成；服务器上已有备份时点「刷新备份列表」）</td></tr>';
+        body.innerHTML = '<tr><td colspan="4" style="color:var(--text-sub)">暂无历史备份（每次发布会记录本版本和上一个版本，多 jar 会按版本整组记录；服务器上已有备份时点「刷新备份列表」）</td></tr>';
         return;
       }
       body.innerHTML = list.map(function (b) {
-        return '<tr><td>' + escapeHtml(b.name) + '</td><td>' + escapeHtml(b.size) + '</td><td>'
-          + escapeHtml(b.time) + '</td><td><button data-rollback="' + escapeHtml(b.name) + '">回滚</button></td></tr>';
+        // 后端多 jar：一条记录代表一个版本（display = 「3 个 jar：a.jar、b.jar」），
+        // 前端仍按单备份包展示；回滚时后端会整组还原
+        var title = escapeHtml(b.name) + (b.count && parseInt(b.count, 10) > 1 ? '（' + escapeHtml(b.jars || '') + '）' : '');
+        return '<tr><td title="' + title + '">' + escapeHtml(b.display || b.name) + '</td><td>'
+          + escapeHtml(b.size) + '</td><td>'
+          + escapeHtml(b.time) + '</td><td><button data-rollback="' + escapeHtml(b.name)
+          + '" data-count="' + escapeHtml(b.count || '1') + '" data-version="' + escapeHtml(b.version || '')
+          + '">回滚</button></td></tr>';
       }).join('');
       bindBackupRows();
     }).catch(function (e) {
@@ -4063,10 +4011,15 @@
     Array.prototype.forEach.call($('backupBody').querySelectorAll('button[data-rollback]'), function (b) {
       b.onclick = function () {
         var name = b.getAttribute('data-rollback');
+        var count = parseInt(b.getAttribute('data-count'), 10) || 1;
+        var version = b.getAttribute('data-version') || '';
         var isFe = currentTarget && currentTarget.type === 'frontend';
         if (!confirm(isFe
             ? '确定用 ' + name + ' 恢复「' + (currentTarget.name || '') + '」的发布目录吗？'
-            : '确定把 ' + name + ' 回滚为当前运行包并重启吗？')) {
+            : (count > 1
+                ? '确定回滚到版本 ' + version + ' 吗？\n本次会还原该版本的全部 ' + count
+                  + ' 个 jar，并移除不属于该版本的旧 jar，随后重启应用。'
+                : '确定把 ' + name + ' 回滚为当前运行包并重启吗？'))) {
           return;
         }
         busy(b, true);

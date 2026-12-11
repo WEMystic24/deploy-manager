@@ -187,6 +187,33 @@ public class DeployTargetStore {
     }
 
     /**
+     * 直接替换 jar 文件名列表（回滚到某个版本后，实际目录里只有这一版的 jar），
+     * 不触发完整表单校验，仅更新时间字段。
+     */
+    public void setJarNames(String id, List<String> names) {
+        if (id == null || names == null) {
+            return;
+        }
+        DeployTarget t = cache.get(id);
+        if (t == null) {
+            return;
+        }
+        List<String> cleaned = new ArrayList<String>();
+        for (String n : names) {
+            if (ShellUtil.isNotBlank(n) && !cleaned.contains(n.trim())) {
+                cleaned.add(n.trim());
+            }
+        }
+        t.setJarNames(cleaned);
+        // 主 jar 不在这一版里时跟着换掉，避免状态查询 / 日志路径指向已删除的包
+        if (!cleaned.isEmpty() && (ShellUtil.isBlank(t.getJarName()) || !cleaned.contains(t.getJarName()))) {
+            t.setJarName(cleaned.get(0));
+        }
+        t.setUpdateTime(now());
+        persist();
+    }
+
+    /**
      * 调整某台服务器下发布配置的顺序。
      * 传入该服务器全部发布配置 id 的新顺序；其他服务器的配置在缓存中的位置保持不变。
      */
