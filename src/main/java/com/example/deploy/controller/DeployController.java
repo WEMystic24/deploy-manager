@@ -59,8 +59,9 @@ public class DeployController {
     /** 前端类型：手动上传压缩包（zip / 7z，按内容识别），服务端自动解压到发布目录（备份 / 更新方式与「一键发布」一致） */
     @PostMapping("/deploy/{targetId}/upload-zip")
     public R<String> deployUploadZip(@PathVariable("targetId") String targetId,
-                                     @RequestParam("file") MultipartFile file) {
-        return R.ok(deployService.deployFrontendZipAsync(targetId, file).taskId);
+                                     @RequestParam("file") MultipartFile file,
+                                     @RequestParam(value = "folder", required = false) String folder) {
+        return R.ok(deployService.deployFrontendZipAsync(targetId, file, folder).taskId);
     }
 
     /**
@@ -90,6 +91,7 @@ public class DeployController {
                                  @RequestParam(value = "totalChunks", defaultValue = "-1") int totalChunks,
                                  @RequestParam(value = "fileName", required = false) String fileName,
                                  @RequestParam(value = "restart", defaultValue = "true") boolean restart,
+                                 @RequestParam(value = "folder", required = false) String folder,
                                  @RequestParam(value = "file", required = false) MultipartFile file) {
         if ("status".equals(action)) {
             if (uploadId == null || uploadId.isEmpty()) {
@@ -122,7 +124,7 @@ public class DeployController {
             }
             String mergedPath = chunkUploadService.merge(uploadId, totalChunks, fileName);
             // 合并产物在本服务磁盘上，按发布配置类型分流：前端类型走静态资源发布，后端类型走 jar 发布（含重启）
-            return R.ok(deployService.deployFileAsync(targetId, mergedPath, restart).taskId);
+            return R.ok(deployService.deployFileAsync(targetId, mergedPath, restart, folder).taskId);
         }
         throw new IllegalArgumentException("未知的 action: " + action);
     }

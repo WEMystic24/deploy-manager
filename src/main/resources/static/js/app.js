@@ -1508,10 +1508,7 @@
     }
   }
 
-  // ------------------------------------------------ 一键发布：选择发布方式
-
-  /** 弹窗里正在操作的发布配置 */
-  var deployPickTarget = null;
+  // ------------------------------------------------ 通用选择弹窗 / 一键发布选择发布方式
 
   /** 「本机路径发布」可用的路径：前端看 frontendPath，后端默认部署看 localPath；自定义多 jar 不走本机路径 */
   function localDeployPath(t) {
@@ -1520,6 +1517,39 @@
     }
     var p = t.type === 'frontend' ? t.frontendPath : t.localPath;
     return (p || '').trim();
+  }
+
+  /**
+   * 通用「多个选项选一个」弹窗（复用 #deployPickMask）。
+   * cfg: { title, sub, hint, options: [{ ico, title, tag, path, desc, onPick }] }
+   */
+  function openChooser(cfg) {
+    $('deployPickTitle').textContent = cfg.title || '请选择';
+    $('deployPickSub').textContent = cfg.sub || '';
+    $('deployPickHint').textContent = cfg.hint || '';
+    $('deployPickList').innerHTML = (cfg.options || []).map(function (o) {
+      return '<button type="button" class="deploy-pick">'
+        + '<span class="dp-ico">' + (o.ico || '•') + '</span>'
+        + '<span class="dp-main">'
+        + '<span class="dp-title">' + escapeHtml(o.title || '')
+        + (o.tag ? '<span class="dp-tag">' + escapeHtml(o.tag) + '</span>' : '') + '</span>'
+        + (o.path ? '<div class="dp-path">' + escapeHtml(o.path) + '</div>' : '')
+        + (o.desc ? '<div class="dp-desc">' + escapeHtml(o.desc) + '</div>' : '')
+        + '</span></button>';
+    }).join('');
+    var btns = $('deployPickList').querySelectorAll('.deploy-pick');
+    Array.prototype.forEach.call(btns, function (el, i) {
+      el.onclick = function () {
+        var opt = (cfg.options || [])[i];
+        closeChooser();
+        if (opt && opt.onPick) { opt.onPick(); }
+      };
+    });
+    $('deployPickMask').classList.add('show');
+  }
+
+  function closeChooser() {
+    $('deployPickMask').classList.remove('show');
   }
 
   /**
@@ -1537,7 +1567,6 @@
     var opts = [];
     if (localPath) {
       opts.push({
-        mode: 'local',
         ico: '📁',
         title: '本机路径发布',
         tag: '免上传选择',
@@ -1545,54 +1574,36 @@
         desc: isFe
           ? '直接打包该目录上传，备份后解压到发布目录（部署平台与目录在同一台机器时可用）'
           : '直接读取本机 jar 上传并发布（部署平台与被发布应用在同一台机器时可用），发布后'
-            + (t.restartLocal === false ? '不重启' : '自动重启')
+            + (t.restartLocal === false ? '不重启' : '自动重启'),
+        onPick: function () { pickDeployMode(t, 'local'); }
       });
     }
     opts.push({
-      mode: 'upload',
       ico: '⬆️',
       title: isFe ? '上传压缩包部署' : '上传 jar 包部署',
       desc: isFe
         ? '选择本地 zip / 7z 压缩包上传，先备份再解压到发布目录'
         : (custom
             ? '选择本地 jar 包（可多选），一次上传后统一 备份 → 停止 → 启动'
-            : '选择本地 jar 文件上传，自动完成 备份 → 停止 → 启动')
+            : '选择本地 jar 文件上传，自动完成 备份 → 停止 → 启动'),
+      onPick: function () { pickDeployMode(t, 'upload'); }
     });
-    deployPickTarget = t;
-    $('deployPickTitle').textContent = '发布方式 · ' + (t.name || '未命名');
-    $('deployPickSub').textContent = localPath
-      ? '选择本次用哪种方式发布：'
-      : '该配置没有设置本机发布路径，只能上传文件发布：';
-    $('deployPickHint').textContent = localPath
-      ? ''
-      : (custom
-          ? '自定义部署包含多个 jar，下一步会一次选中全部 jar 上传。'
-          : '如需改用本机路径发布，可在「编辑」里填写本机发布路径后保存。');
-    $('deployPickList').innerHTML = opts.map(function (o) {
-      return '<button type="button" class="deploy-pick" data-mode="' + o.mode + '">'
-        + '<span class="dp-ico">' + o.ico + '</span>'
-        + '<span class="dp-main">'
-        + '<span class="dp-title">' + escapeHtml(o.title)
-        + (o.tag ? '<span class="dp-tag">' + escapeHtml(o.tag) + '</span>' : '') + '</span>'
-        + (o.path ? '<div class="dp-path">' + escapeHtml(o.path) + '</div>' : '')
-        + '<div class="dp-desc">' + escapeHtml(o.desc) + '</div>'
-        + '</span></button>';
-    }).join('');
-    Array.prototype.forEach.call($('deployPickList').querySelectorAll('.deploy-pick'), function (el) {
-      el.onclick = function () { pickDeployMode(el.getAttribute('data-mode')); };
+    openChooser({
+      title: '发布方式 · ' + (t.name || '未命名'),
+      sub: localPath
+        ? '选择本次用哪种方式发布：'
+        : '该配置没有设置本机发布路径，只能上传文件发布：',
+      hint: localPath
+        ? ''
+        : (custom
+            ? '自定义部署包含多个 jar，下一步会一次选中全部 jar 上传。'
+            : '如需改用本机路径发布，可在「编辑」里填写本机发布路径后保存。'),
+      options: opts
     });
-    $('deployPickMask').classList.add('show');
-  }
-
-  function closeDeployPicker() {
-    $('deployPickMask').classList.remove('show');
-    deployPickTarget = null;
   }
 
   /** 按所选方式执行发布：本机路径走 /local（前端走 /frontend），上传则打开文件选择 */
-  function pickDeployMode(mode) {
-    var t = deployPickTarget;
-    closeDeployPicker();
+  function pickDeployMode(t, mode) {
     if (!t || !current) { return; }
     var isFe = t.type === 'frontend';
     if (mode === 'local') {
@@ -1770,6 +1781,102 @@
     if (!t) { return ''; }
     if (t.frontendPath) { return pathFolderName(t.frontendPath); }
     return t.frontendFolder ? String(t.frontendFolder).trim() : '';
+  }
+
+  /**
+   * 由压缩包文件名推导部署子目录（与后端 frontendFolder() 同规则）：
+   * 去掉路径、分片产物前缀（final-）、时间戳前缀，反复去掉 .zip/.7z/.tar.gz 等后缀，
+   * 再把非法字符换成下划线。推不出来时返回空串。
+   */
+  function feDeriveFolder(fileName) {
+    var n = String(fileName || '').replace(/^.*[\\/]/, '');
+    n = n.replace(/^final-/, '').replace(/^\d{14,17}-/, '');
+    var prev;
+    do {
+      prev = n;
+      n = n.replace(/\.(zip|7z|tar\.gz|tgz|tar)$/i, '');
+    } while (n !== prev);
+    n = n.replace(/[\\/:*?"<>|\s]/g, '_').trim();
+    if (!n || n.indexOf('..') >= 0) { return ''; }
+    return n;
+  }
+
+  /** 目录名比较用的归一化键：与 feDeriveFolder 的非法字符替换规则一致 */
+  function folderKey(name) {
+    return String(name || '').trim().replace(/[\\/:*?"<>|\s]/g, '_');
+  }
+
+  /** File → 包内顶层文件夹名 的缓存（避免同一文件重复解析） */
+  var zipTopCache = (typeof WeakMap === 'function') ? new WeakMap() : null;
+
+  /**
+   * 读 zip 中央目录，返回「包内唯一顶层文件夹名」（与后端 zipTopLevelDir 同规则）：
+   * 根上直接有文件、有多于一个顶层项、zip64、解析失败时返回 ''。
+   * 用途：多台服务器的包名各不相同，但包里都是一个 dist 文件夹 —— 以包内文件夹为准。
+   * 同一个 File 只解析一次（解析结果缓存，重复确认时不重复读盘）。
+   */
+  function feZipTopFolder(file) {
+    if (zipTopCache && file && zipTopCache.has(file)) {
+      return Promise.resolve(zipTopCache.get(file));
+    }
+    return new Promise(function (resolve) {
+      var cache = function (v) {
+        try { if (zipTopCache && file) { zipTopCache.set(file, v); } } catch (e) { /* ignore */ }
+        resolve(v);
+      };
+      var size = file && file.size ? file.size : 0;
+      if (size < 22) { cache(''); return; }
+      var tailLen = Math.min(size, 66 * 1024);
+      var read = function (start, end) { return file.slice(start, end).arrayBuffer(); };
+      read(size - tailLen, size).then(function (buf) {
+        var dv = new DataView(buf);
+        var eocd = -1;
+        for (var i = buf.byteLength - 22; i >= 0; i--) {
+          if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+        }
+        if (eocd < 0) { cache(''); return; }
+        var count = dv.getUint16(eocd + 10, true);
+        var cdSize = dv.getUint32(eocd + 12, true);
+        var cdOff = dv.getUint32(eocd + 16, true);
+        // zip64：中央目录偏移/数量放在扩展字段里，这里不处理，退回按包名判断
+        if (count === 0xffff || cdOff === 0xffffffff || cdSize === 0xffffffff) { cache(''); return; }
+        var start = Math.min(cdOff, size);
+        var end = Math.min(cdOff + cdSize, size);
+        if (end <= start) { cache(''); return; }
+        read(start, end).then(function (cdBuf) {
+          cache(feTopFromCentralDir(cdBuf));
+        }).catch(function () { cache(''); });
+      }).catch(function () { cache(''); });
+    });
+  }
+
+  /** 从 zip 中央目录数据里提取唯一顶层文件夹名（'' 表示没有 / 多个 / 解析不出） */
+  function feTopFromCentralDir(buf) {
+    var dv = new DataView(buf);
+    var off = 0;
+    var tops = {};
+    var count = 0;
+    var decoder = null;
+    try { decoder = new TextDecoder('utf-8'); } catch (e) { return ''; }
+    while (off + 46 <= buf.byteLength && dv.getUint32(off, true) === 0x02014b50) {
+      var nameLen = dv.getUint16(off + 28, true);
+      var extraLen = dv.getUint16(off + 30, true);
+      var commentLen = dv.getUint16(off + 32, true);
+      if (off + 46 + nameLen > buf.byteLength) { return ''; }
+      var name = decoder.decode(new Uint8Array(buf, off + 46, nameLen)).replace(/\\/g, '/');
+      if (name.indexOf('\uFFFD') >= 0) { return ''; }   // 非 UTF-8 文件名：不猜
+      if (name && name.indexOf('__MACOSX/') !== 0) {
+        var slash = name.indexOf('/');
+        if (slash < 0) { return ''; }                   // 根上有文件 → 没有公共顶层目录
+        var top = name.substring(0, slash);
+        if (top) {
+          if (!tops[top]) { tops[top] = 1; count++; }
+          if (count > 1) { return ''; }
+        }
+      }
+      off += 46 + nameLen + extraLen + commentLen;
+    }
+    return count === 1 ? Object.keys(tops)[0] : '';
   }
 
   /** 弹窗里当前的部署子目录名：手填的「部署子目录」优先，否则由本机发布路径推导 */
@@ -2872,7 +2979,77 @@
       return;
     }
     var restart = $('restartAfterUpload').checked ? 'true' : 'false';
+    if (currentTarget.type === 'frontend') {
+      // 压缩包名与配置里的部署子目录不一致时，先让用户确认用哪个目录（避免传了 dist.zip 还发到旧目录）
+      var tid = currentTarget.id;
+      confirmFrontendFolder(currentTarget, file, function (folder) {
+        chunkedUploadDeploy(file, tid, restart, folder);
+      });
+      return;
+    }
     chunkedUploadDeploy(file, currentTarget.id, restart);
+  }
+
+  /**
+   * 前端压缩包：部署子目录确认。
+   * 配置里已有目录、且与本次压缩包名推导出的目录不一致时弹窗二选一：
+   * <ul>
+   *   <li>按本次包名：部署到新目录，并把新目录写回配置（备份 / 历史版本 / 回滚一起切过去）；</li>
+   *   <li>仍用当前：保持配置不变，压缩包内容解压到原目录。</li>
+   * </ul>
+   * 一致或配置里没目录时直接 proceed(null)，由后端按文件名推导。
+   */
+  function confirmFrontendFolder(target, file, proceed) {
+    // zip 先读包内结构：有唯一顶层文件夹（如 dist）就以它为准，不弹框 ——
+    // 多台服务器的包名各不相同（dist(有统一身份认证).zip / dist(1).zip…），但包里都是 dist
+    if (/\.zip$/i.test((file && file.name) || '')) {
+      feZipTopFolder(file).then(function (top) {
+        if (top) {
+          if (!target.frontendPath && folderKey(top) !== folderKey(feFolder(target))) {
+            toast('按压缩包内的文件夹「' + top + '」部署，配置的部署子目录已同步', 'ok');
+          }
+          proceed(null);
+          return;
+        }
+        askFolderByFileName(target, file, proceed);
+      }).catch(function () { askFolderByFileName(target, file, proceed); });
+      return;
+    }
+    askFolderByFileName(target, file, proceed);
+  }
+
+  /** 包里没有唯一顶层文件夹（根上直接是文件 / 7z）时，按包名推导并与配置比较，不一致才弹框 */
+  function askFolderByFileName(target, file, proceed) {
+    var derived = feDeriveFolder(file && file.name);
+    var currentFolder = feFolder(target);
+    // 目录名允许带空格等字符（服务器上就是这个名字），比较时把两边按同一规则归一化，避免同名也弹框
+    if (!derived || !currentFolder || folderKey(derived) === folderKey(currentFolder)) {
+      proceed(null);
+      return;
+    }
+    var remote = (target.remoteDir || '发布目录').replace(/\/+$/, '');
+    openChooser({
+      title: '部署子目录和压缩包名不一致',
+      sub: '本次上传「' + (file.name || '') + '」按包名应部署到「' + derived
+        + '」，当前配置的部署子目录是「' + currentFolder + '」。',
+      hint: '选「按本次包名」会把配置里的部署子目录改成新名字，备份 / 历史版本 / 回滚也一起切过去；'
+        + '选「仍用当前」则目录保持不变（旧目录里的文件不会被改动）。',
+      options: [
+        {
+          ico: '📦',
+          title: '按本次包名：' + derived,
+          tag: '推荐',
+          desc: '部署到 ' + remote + '/' + derived + '，并更新配置里的部署子目录',
+          onPick: function () { proceed(derived); }
+        },
+        {
+          ico: '📁',
+          title: '仍用当前：' + currentFolder,
+          desc: '保持配置不变，压缩包内容解压到该目录',
+          onPick: function () { proceed(currentFolder); }
+        }
+      ]
+    });
   }
 
   /**
@@ -2943,19 +3120,30 @@
       toast('只支持 .zip / .7z 压缩包：' + file.name, 'err');
       return;
     }
-    var fd = new FormData();
-    fd.append('file', file, file.name);
-    showUploadBox();
-    updateUploadBar(0, '准备上传 ' + file.name + '…', '');
-    xhrUpload('/api/deploy/' + targetId + '/upload-zip', fd, function (pct, loaded, total, speed) {
-      updateUploadBar(pct, '上传中 ' + pct + '%（' + file.name + '）', formatSize(speed) + '/s');
-    }).then(function (taskId) {
-      updateUploadBar(100, '压缩包已上传，正在解压…', '');
-      return subscribeTask(taskId);
-    }).catch(function (e) {
-      $('uploadBox').style.display = 'none';
-      toast((e && e.message) || '上传失败', 'err');
-    });
+    var t = currentTarget && currentTarget.id === targetId ? currentTarget : null;
+    if (!t) {
+      doUpload(null);
+      return;
+    }
+    // 与卡片上传一致：包名和配置里的部署子目录不一致时先确认
+    confirmFrontendFolder(t, file, doUpload);
+
+    function doUpload(folder) {
+      var fd = new FormData();
+      fd.append('file', file, file.name);
+      if (folder) { fd.append('folder', folder); }
+      showUploadBox();
+      updateUploadBar(0, '准备上传 ' + file.name + '…', '');
+      xhrUpload('/api/deploy/' + targetId + '/upload-zip', fd, function (pct, loaded, total, speed) {
+        updateUploadBar(pct, '上传中 ' + pct + '%（' + file.name + '）', formatSize(speed) + '/s');
+      }).then(function (taskId) {
+        updateUploadBar(100, '压缩包已上传，正在解压…', '');
+        return subscribeTask(taskId);
+      }).catch(function (e) {
+        $('uploadBox').style.display = 'none';
+        toast((e && e.message) || '上传失败', 'err');
+      });
+    }
   }
 
   /** 一键发布：选择一个本地 jar 后，自动完成「上传 → 备份 → 停止 → 启动」整套流程（始终重启，分片 + 断点续传） */
@@ -3158,7 +3346,7 @@
    *  3) 全部到齐后 finish，服务端合并并触发“本机路径发布”（SFTP + 备份 + 重启），返回 taskId；
    *  4) 交给 subscribeTask 显示后台发布进度。
    */
-  function chunkedUploadDeploy(file, targetId, restart) {
+  function chunkedUploadDeploy(file, targetId, restart, folder) {
     var CHUNK = 5 * 1024 * 1024; // 5MB 一片
     var total = file.size;
     var totalChunks = Math.max(1, Math.ceil(total / CHUNK));
@@ -3178,7 +3366,7 @@
         if (j.code === 0 && Array.isArray(j.data)) {
           j.data.forEach(function (i) { done[i] = true; });
         }
-        return uploadMissingChunks(file, targetId, uploadId, fileName, totalChunks, CHUNK, done, restart);
+        return uploadMissingChunks(file, targetId, uploadId, fileName, totalChunks, CHUNK, done, restart, folder);
       })
       .catch(function (e) {
         $('uploadBox').style.display = 'none';
@@ -3188,7 +3376,7 @@
 
   /** 逐片上传缺失分片，全部完成后发起 finish 并订阅发布进度。
    *  每片失败自动重试（最多 3 次，退避 1s），避免链路抖动导致整体上传失败。 */
-  function uploadMissingChunks(file, targetId, uploadId, fileName, totalChunks, CHUNK, done, restart) {
+  function uploadMissingChunks(file, targetId, uploadId, fileName, totalChunks, CHUNK, done, restart, folder) {
     var index = 0;
     // 已传字节基数（用于整体进度：基于已传字节 / 总字节，避免最后一片卡 99%）
     var baseSent = 0;
@@ -3229,7 +3417,7 @@
         index++;
       }
       if (index >= totalChunks) {
-        finishChunkedUpload(targetId, uploadId, fileName, totalChunks, restart);
+        finishChunkedUpload(targetId, uploadId, fileName, totalChunks, restart, folder);
         return;
       }
       var cur = index;
@@ -3247,7 +3435,7 @@
   }
 
   /** 合并分片并触发发布，返回 taskId 后交给 SSE 进度 */
-  function finishChunkedUpload(targetId, uploadId, fileName, totalChunks, restart) {
+  function finishChunkedUpload(targetId, uploadId, fileName, totalChunks, restart, folder) {
     updateUploadBar(100, '分片已全部上传，正在合并并发布…', '');
     var fd = new FormData();
     fd.append('action', 'finish');
@@ -3255,6 +3443,8 @@
     fd.append('totalChunks', String(totalChunks));
     fd.append('fileName', fileName);
     fd.append('restart', restart);
+    // 前端压缩包：用户选定的部署子目录（与包名不一致时由弹窗确认，null 则按配置 / 文件名推导）
+    if (folder) { fd.append('folder', folder); }
     request('/api/deploy/' + targetId + '/chunk', { method: 'POST', body: fd })
       .then(function (taskId) {
         // 交由 subscribeTask 无缝接管为后端 SFTP/备份/重启进度
@@ -5647,8 +5837,8 @@
     $('btnClosePick').onclick = closePickModal;
     $('btnCancelPick').onclick = closePickModal;
     // 一键发布：选择发布方式弹窗
-    $('btnCloseDeployPick').onclick = closeDeployPicker;
-    $('btnCancelDeployPick').onclick = closeDeployPicker;
+    $('btnCloseDeployPick').onclick = closeChooser;
+    $('btnCancelDeployPick').onclick = closeChooser;
     $('btnPickAll').onclick = function () {
       pickCtx.sections.forEach(function (sec) {
         (sec.servers || []).forEach(function (s) { pickCtx.selected[pickKeyOf(s)] = true; });

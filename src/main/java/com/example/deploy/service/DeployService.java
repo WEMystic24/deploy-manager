@@ -293,9 +293,16 @@ public class DeployService {
 
     /** 按配置类型分流的文件发布入口：前端类型走静态资源发布，后端类型走 jar 发布（含重启）。用于「选择文件上传」发布 */
     public DeployTask deployFileAsync(String targetId, String localPath, boolean restart) {
+        return deployFileAsync(targetId, localPath, restart, null);
+    }
+
+    /**
+     * @param folderOverride 前端类型可选：用户选定的部署子目录（null = 按配置 / 文件名推导）
+     */
+    public DeployTask deployFileAsync(String targetId, String localPath, boolean restart, String folderOverride) {
         DeployTarget target = resolveTarget(targetId);
         if ("frontend".equals(target.getType())) {
-            return deployFrontendFileAsync(targetId, localPath);
+            return deployFrontendFileAsync(targetId, localPath, folderOverride);
         }
         return deployByLocalPathAsync(targetId, localPath, restart);
     }
@@ -309,6 +316,13 @@ public class DeployService {
      * dist.7z.zip，扩展名不可信。
      */
     public DeployTask deployFrontendZipAsync(String targetId, MultipartFile file) {
+        return deployFrontendZipAsync(targetId, file, null);
+    }
+
+    /**
+     * @param folderOverride 用户在「部署子目录与压缩包名不一致」弹窗里选定的目录（null = 按配置 / 文件名推导）
+     */
+    public DeployTask deployFrontendZipAsync(String targetId, MultipartFile file, String folderOverride) {
         if (file == null || file.isEmpty()) {
             throw new IllegalArgumentException("请选择要上传的压缩包");
         }
@@ -325,19 +339,28 @@ public class DeployService {
             throw new IllegalArgumentException("不是有效的 zip / 7z 压缩包：" + original
                     + "（请用 zip -r 或 7z a 重新打包，不要只改扩展名）");
         }
-        // 没有「本机发布路径」时，部署子目录取压缩包文件名（dist.zip → dist、dist.7z.zip → dist），
-        // 并记到配置里，保证后续备份 / 清空 / 回滚 / 状态展示用的是同一个目录
-        String folder = frontendFolder(target, original);
+        // 部署子目录优先级：本机发布路径 → 弹窗选定 → 压缩包内唯一顶层文件夹 → 配置 → 包名
+        // 多台服务器的包名常常不一样（dist(有统一身份认证).zip / dist(1).zip），但包里都是 dist 文件夹，
+        // 所以优先按「包内的文件夹」定目录，包名只在包里没有唯一顶层目录时才用
+        String archiveTop = fmt == ArchiveFormat.ZIP ? zipTopLevelDir(local) : null;
+        String folder = frontendFolder(target, original, folderOverride, archiveTop);
         DeployTask task = createTask(config, target, "DEPLOY");
         declareFrontendSteps(task, target, true);
         final ServerConfig cfg = config;
-        final DeployTarget t = rememberFrontendFolder(target, folder);
+        // 用户明确选了目录、或按包内文件夹确定了目录时强制写回配置（原来只在配置为空时才记，
+        // 导致换了包名 / 换了包内目录也一直用旧目录）
+        final DeployTarget t = rememberFrontendFolder(target, folder,
+                ShellUtil.isNotBlank(folderOverride) || ShellUtil.isNotBlank(archiveTop));
         executor.submit(() -> doFrontendDeploy(task, cfg, t, local, folder));
         return task;
     }
 
     /** 前端类型：用本服务磁盘上已有的文件（如分片上传合并产物 / 本机打包产物）发布静态资源，异步返回任务 */
     public DeployTask deployFrontendFileAsync(String targetId, String localPath) {
+        return deployFrontendFileAsync(targetId, localPath, null);
+    }
+
+    public DeployTask deployFrontendFileAsync(String targetId, String localPath, String folderOverride) {
         DeployTarget target = resolveTarget(targetId);
         if (!"frontend".equals(target.getType())) {
             throw new IllegalArgumentException("该发布配置不是前端类型，请使用后端发布流程");
@@ -353,17 +376,52 @@ public class DeployService {
         DeployTask task = createTask(config, target, "DEPLOY");
         declareFrontendSteps(task, target, isArchive(src));
         final ServerConfig cfg = config;
-        final DeployTarget t = target;
-        final String folder = frontendFolder(target, src.getName());
+        // 与 upload-zip 一致：zip 包内有唯一顶层文件夹时，以包内文件夹为部署子目录
+        String archiveTop = detectArchive(src) == ArchiveFormat.ZIP ? zipTopLevelDir(src) : null;
+        final String folder = frontendFolder(target, src.getName(), folderOverride, archiveTop);
+        final DeployTarget t = rememberFrontendFolder(target, folder,
+                ShellUtil.isNotBlank(folderOverride) || ShellUtil.isNotBlank(archiveTop));
         executor.submit(() -> doFrontendDeploy(task, cfg, t, src, folder));
         return task;
     }
 
     /**
-     * 前端部署子目录名：优先「本机发布路径」末级目录名，其次配置里的部署子目录，
-     * 都没有时取本次上传的文件名（dist.zip → dist），最后兜底 app。
+     * 前端部署子目录名，按优先级：
+     * <ol>
+     *   <li>「本机发布路径」末级目录名（站点目录固定，不因上传别的包而改变）；</li>
+     *   <li>{@code folderOverride}：用户在「目录与包名不一致」弹窗里明确选择的目录；</li>
+     *   <li>{@code archiveTop}：压缩包内的唯一顶层文件夹（多台服务器包名不同、内容都是 dist 时靠这个）；</li>
+     *   <li>配置里的部署子目录；</li>
+     *   <li>本次上传的文件名（dist.zip → dist）；</li>
+     *   <li>兜底 app。</li>
+     * </ol>
      */
     private static String frontendFolder(DeployTarget target, String fileName) {
+        return frontendFolder(target, fileName, null, null);
+    }
+
+    private static String frontendFolder(DeployTarget target, String fileName, String folderOverride) {
+        return frontendFolder(target, fileName, folderOverride, null);
+    }
+
+    private static String frontendFolder(DeployTarget target, String fileName, String folderOverride,
+                                         String archiveTop) {
+        // 本机发布路径是权威目录（nginx 指向它），显式覆盖只在没有本机路径时生效
+        if (target != null && ShellUtil.isNotBlank(target.getFrontendPath())) {
+            String fn = target.deployFolderName();
+            if (ShellUtil.isNotBlank(fn)) {
+                // 兼容旧版本误记的值：上传 dist.7z.zip 时曾把子目录记成 dist.7z，这里纠正成 dist
+                String cleaned = stripArchiveSuffix(fn.trim());
+                return cleaned.isEmpty() ? fn.trim() : cleaned;
+            }
+        }
+        if (ShellUtil.isNotBlank(folderOverride)) {
+            return checkedFolderName(folderOverride);
+        }
+        // 压缩包内的唯一顶层文件夹（如 dist）：多台服务器包名不同、内容都是 dist 时靠这个落到同一目录
+        if (ShellUtil.isNotBlank(archiveTop) && isSafeFolderName(archiveTop)) {
+            return archiveTop.trim();
+        }
         String fn = target == null ? null : target.deployFolderName();
         if (ShellUtil.isNotBlank(fn)) {
             // 兼容旧版本误记的值：上传 dist.7z.zip 时曾把子目录记成 dist.7z，这里纠正成 dist
@@ -399,6 +457,27 @@ public class DeployService {
 
     private static boolean hasArchiveSuffix(String name) {
         return name != null && !name.equals(stripArchiveSuffix(name));
+    }
+
+    /**
+     * 校验用户在弹窗里选定的部署子目录名：只能是单级目录名（不能含路径分隔符 / .. / 非法字符），
+     * 最多 64 字符。空格允许（服务器上确实存在「dist(有统一身份认证) (1)」这种带空格的目录）。
+     * 前端也会做同样校验，这里是兜底。
+     */
+    private static String checkedFolderName(String folder) {
+        if (!isSafeFolderName(folder)) {
+            throw new IllegalArgumentException("部署子目录名不合法：" + folder
+                    + "（只能是单级目录名，不能含 / \\ .. 等字符）");
+        }
+        return folder.trim();
+    }
+
+    /** 目录名是否安全可用：单级、≤64 字符、不含 .. / 路径分隔符 / : * ? " &lt; &gt; | 换行制表符（空格允许） */
+    private static boolean isSafeFolderName(String name) {
+        String s = name == null ? "" : name.trim();
+        return !s.isEmpty() && s.length() <= 64 && !s.contains("..")
+                && !s.contains("/") && !s.contains("\\")
+                && !s.matches(".*[:*?\"<>|\\r\\n\\t].*");
     }
 
     /** 前端压缩包格式：按<b>文件内容</b>识别，不信任扩展名（Windows 选择器会把 dist.7z 存成 dist.7z.zip） */
@@ -495,14 +574,30 @@ public class DeployService {
      * <p>旧版本会把 dist.7z.zip 记成 dist.7z，这类带压缩包后缀的脏值也在这里顺手纠正。
      */
     private DeployTarget rememberFrontendFolder(DeployTarget target, String folder) {
+        return rememberFrontendFolder(target, folder, false);
+    }
+
+    /**
+     * @param force 用户在弹窗里明确选了目录（例如「按本次压缩包名」）时为 true：
+     *              即使配置里已有别的目录也要覆盖写回，否则会出现「传了 dist.zip 还一直发到旧目录」。
+     */
+    private DeployTarget rememberFrontendFolder(DeployTarget target, String folder, boolean force) {
         if (target == null || ShellUtil.isBlank(folder)) {
             return target;
         }
-        String current = target.deployFolderName();
-        if (ShellUtil.isNotBlank(current) && !hasArchiveSuffix(current)) {
-            return target; // 已有正常值，不动
+        // 有本机发布路径时目录由它决定，不往配置里写
+        if (ShellUtil.isNotBlank(target.getFrontendPath())) {
+            return target;
         }
-        if (ShellUtil.isNotBlank(current) && current.trim().equals(folder)) {
+        String current = target.deployFolderName();
+        if (!force) {
+            if (ShellUtil.isNotBlank(current) && !hasArchiveSuffix(current)) {
+                return target; // 已有正常值，不动
+            }
+            if (ShellUtil.isNotBlank(current) && current.trim().equals(folder)) {
+                return target;
+            }
+        } else if (ShellUtil.isNotBlank(current) && current.trim().equals(folder)) {
             return target;
         }
         try {
