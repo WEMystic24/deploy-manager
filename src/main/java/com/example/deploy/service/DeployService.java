@@ -2538,14 +2538,18 @@ public class DeployService {
 
     /**
      * 自动解压脚本：把服务器上的压缩包解到 {@code <发布目录>/<folder>}（备份、清空用的也是这个目录）。
-     * <ul>
-     *   <li>zip 且包内是「一层目录 + 文件」（常见于右键压缩整个 dist 文件夹）：解到发布目录；
-     *       该目录名与 folder 不同时再改名为 folder，保证最终路径一致；</li>
-     *   <li>zip 且包内根上直接是文件（{@code cd dist && zip -r x.zip .}）：用 {@code -d folder} 解到子目录；</li>
-     *   <li>7z：先解到临时目录，再把「唯一顶层目录」或全部内容规整到 folder，兼容两种打包习惯。</li>
-     * </ul>
+     * <p>统一「先解到临时目录，再把内容择出来搬进 folder」的策略，避免出现
+     * {@code dist/dist/...} 这种包内已有 dist 目录、又整体解进 dist 的套娃：
+     * <ol>
+     *   <li>临时目录里有与 folder 同名的目录（最常见：包内就是 dist/）→ 用它；</li>
+     *   <li>否则临时目录只有一个顶层目录（如包内是 web/）→ 用它（相当于是改名）；</li>
+     *   <li>否则（根上直接是文件 / 多个顶层项）→ 用整个临时目录内容。</li>
+     * </ol>
+     * 目标目录为空时直接 mv（同盘重命名，零拷贝），否则 {@code cp -a} 合并覆盖。
      * zip 优先 unzip，没有则退回 JDK 的 jar xf；7z 需要服务器安装 p7zip（7z / 7za / 7zr）。
      * 都不可用时明确失败，不会把未解压当成功。
+     *
+     * @param topDir 包内公共顶层目录，仅作说明用途（脚本自己按 folder 判断，兼容多顶层项的包）
      */
     private static String unzipScript(String remoteBase, String zipName, String folder, String topDir,
                                       ArchiveFormat fmt) {
@@ -2553,42 +2557,44 @@ public class DeployService {
             return unzip7zScript(remoteBase, zipName, folder);
         }
         String base = ShellUtil.quote(remoteBase);
-        String z = ShellUtil.quote(zipName);
         String f = ShellUtil.quote(folder);
-        boolean wrapped = topDir != null && !topDir.trim().isEmpty();
-        boolean sameName = wrapped && topDir.trim().equals(folder);
         StringBuilder sb = new StringBuilder();
         sb.append("cd ").append(base).append(" || exit 1\n");
         sb.append("B=\"$(pwd)\"\n");
-        sb.append("Z=").append(z).append("\n");
-        if (wrapped) {
-            // 压缩包自带一层目录：解到发布目录即可（解出来就是 <topDir>/...）
-            sb.append("if command -v unzip >/dev/null 2>&1; then\n");
-            sb.append("  unzip -o \"$B/$Z\" -d \"$B\" || exit 1\n");
-            sb.append("elif command -v jar >/dev/null 2>&1; then\n");
-            sb.append("  ( cd \"$B\" && jar xf \"$B/$Z\" ) || exit 1\n");
-            sb.append("else\n");
-            sb.append("  echo '解压失败：服务器上既没有 unzip 也没有 jar 命令，请先安装 unzip'; exit 1\n");
-            sb.append("fi\n");
-            if (!sameName) {
-                // 包内目录名与目标文件夹名不同（如 dist → web）：改名，保证 nginx 指向的目录不变
-                sb.append("if [ -d ").append(ShellUtil.quote(topDir.trim())).append(" ]; then\n");
-                sb.append("  rm -rf ").append(f).append(" && mv ").append(ShellUtil.quote(topDir.trim()))
-                        .append(' ').append(f).append(" || exit 1\n");
-                sb.append("fi\n");
-            }
-        } else {
-            // 根上就是文件：解到 <发布目录>/<folder>
-            sb.append("if command -v unzip >/dev/null 2>&1; then\n");
-            sb.append("  unzip -o \"$B/$Z\" -d ").append(f).append(" || exit 1\n");
-            sb.append("elif command -v jar >/dev/null 2>&1; then\n");
-            sb.append("  mkdir -p ").append(f).append(" && ( cd ").append(f)
-                    .append(" && jar xf \"$B/$Z\" ) || exit 1\n");
-            sb.append("else\n");
-            sb.append("  echo '解压失败：服务器上既没有 unzip 也没有 jar 命令，请先安装 unzip'; exit 1\n");
-            sb.append("fi\n");
-        }
-        sb.append("rm -f \"$B/$Z\" && echo '已解压到 ").append(remoteBase).append('/').append(folder).append("'\n");
+        sb.append("Z=").append(ShellUtil.quote(zipName)).append("\n");
+        sb.append("F=").append(f).append("\n");
+        sb.append("T=\"$B/.extract-$$\"\n");
+        sb.append("rm -rf \"$T\" && mkdir -p \"$T\" || exit 1\n");
+        sb.append("if command -v unzip >/dev/null 2>&1; then\n");
+        sb.append("  unzip -q -o \"$B/$Z\" -d \"$T\" || { rm -rf \"$T\"; echo '解压失败：unzip 返回错误，压缩包可能已损坏'; exit 1; }\n");
+        sb.append("elif command -v jar >/dev/null 2>&1; then\n");
+        sb.append("  ( cd \"$T\" && jar xf \"$B/$Z\" ) || { rm -rf \"$T\"; echo '解压失败：jar 解压出错'; exit 1; }\n");
+        sb.append("else\n");
+        sb.append("  rm -rf \"$T\"; echo '解压失败：服务器上既没有 unzip 也没有 jar 命令，请先安装 unzip'; exit 1\n");
+        sb.append("fi\n");
+        sb.append("rm -rf \"$T/__MACOSX\"\n");
+        // 选出要搬进 F 的内容
+        sb.append("S=\"$T/$F\"\n");
+        sb.append("if [ ! -d \"$S\" ]; then\n");
+        sb.append("  N=$(find \"$T\" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')\n");
+        sb.append("  if [ \"$N\" = \"1\" ]; then\n");
+        sb.append("    ONE=$(find \"$T\" -mindepth 1 -maxdepth 1)\n");
+        sb.append("    if [ -d \"$ONE\" ]; then S=\"$ONE\"; else S=\"$T\"; fi\n");
+        sb.append("  else\n");
+        sb.append("    S=\"$T\"\n");
+        sb.append("  fi\n");
+        sb.append("fi\n");
+        sb.append("if [ \"$S\" != \"$T\" ]; then\n");
+        sb.append("  if [ -d \"$B/$F\" ] && [ -n \"$(ls -A \"$B/$F\" 2>/dev/null)\" ]; then\n");
+        sb.append("    cp -a \"$S/.\" \"$B/$F/\" || { rm -rf \"$T\"; exit 1; }\n");
+        sb.append("  else\n");
+        sb.append("    rm -rf \"$B/$F\" && mv \"$S\" \"$B/$F\" || { rm -rf \"$T\"; exit 1; }\n");
+        sb.append("  fi\n");
+        sb.append("else\n");
+        sb.append("  mkdir -p \"$B/$F\" || { rm -rf \"$T\"; exit 1; }\n");
+        sb.append("  cp -a \"$T/.\" \"$B/$F/\" || { rm -rf \"$T\"; exit 1; }\n");
+        sb.append("fi\n");
+        sb.append("rm -rf \"$T\" \"$B/$Z\" && echo '已解压到 ").append(remoteBase).append('/').append(folder).append("'\n");
         return sb.toString();
     }
 
@@ -2620,8 +2626,13 @@ public class DeployService {
         sb.append("rm -rf \"$T/__MACOSX\"\n");
         sb.append("N=$(ls -A \"$T\" | wc -l | tr -d ' ')\n");
         sb.append("ONE=$(ls -A \"$T\" | head -n 1)\n");
-        sb.append("if [ \"$N\" = \"1\" ] && [ -d \"$T/$ONE\" ]; then\n");
-        sb.append("  rm -rf \"$F\" && mv \"$T/$ONE\" \"$F\" || exit 1\n");
+        // 优先用与目标目录同名的顶层目录（如包内就是 dist/），其次唯一的顶层目录
+        sb.append("SRC=''\n");
+        sb.append("if [ -d \"$T/$F\" ]; then SRC=\"$T/$F\"\n");
+        sb.append("elif [ \"$N\" = \"1\" ] && [ -d \"$T/$ONE\" ]; then SRC=\"$T/$ONE\"\n");
+        sb.append("fi\n");
+        sb.append("if [ -n \"$SRC\" ]; then\n");
+        sb.append("  rm -rf \"$F\" && mv \"$SRC\" \"$F\" || exit 1\n");
         sb.append("else\n");
         sb.append("  rm -rf \"$F\" && mkdir -p \"$F\" || exit 1\n");
         sb.append("  for x in \"$T\"/* \"$T\"/.[!.]* \"$T\"/..?*; do\n");

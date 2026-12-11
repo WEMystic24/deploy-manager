@@ -3000,19 +3000,16 @@
    * 一致或配置里没目录时直接 proceed(null)，由后端按文件名推导。
    */
   function confirmFrontendFolder(target, file, proceed) {
-    // zip 先读包内结构：有唯一顶层文件夹（如 dist）就以它为准，不弹框 ——
-    // 多台服务器的包名各不相同（dist(有统一身份认证).zip / dist(1).zip…），但包里都是 dist
+    // zip 完全按包内结构走：有唯一顶层文件夹（如 dist）后端就用它，没有则用配置里的目录，
+    // 最后才退回包名 —— 包名往往只是下载副本名（xxx (1).zip），不该拿它来决定站点目录，
+    // 所以 zip 一律不弹「按包名 / 仍用当前」的确认框。
     if (/\.zip$/i.test((file && file.name) || '')) {
       feZipTopFolder(file).then(function (top) {
-        if (top) {
-          if (!target.frontendPath && folderKey(top) !== folderKey(feFolder(target))) {
-            toast('按压缩包内的文件夹「' + top + '」部署，配置的部署子目录已同步', 'ok');
-          }
-          proceed(null);
-          return;
+        if (top && !target.frontendPath && folderKey(top) !== folderKey(feFolder(target))) {
+          toast('按压缩包内的文件夹「' + top + '」部署，配置的部署子目录已同步', 'ok');
         }
-        askFolderByFileName(target, file, proceed);
-      }).catch(function () { askFolderByFileName(target, file, proceed); });
+        proceed(null);
+      }).catch(function () { proceed(null); });
       return;
     }
     askFolderByFileName(target, file, proceed);
