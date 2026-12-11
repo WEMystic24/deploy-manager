@@ -1281,12 +1281,11 @@
       card.setAttribute('data-tid', t.id);
       var meta = targetMetaHtml(t);
       var btns = '<button class="primary" data-act="onedeploy" title="'
-        + (isFe ? (t.frontendPath
-                    ? '按本机发布路径直接发布（上传并执行发布后命令）'
-                    : '该配置没填本机发布路径：点此选择 zip / 7z 压缩包上传并解压')
-                : (isCustomBackend(t)
-                    ? '选择本地 jar 包（可多选）后发布：一次上传全部 jar，再统一 停止→启动'
-                    : '按该配置的目录/jar/启动参数直接发布：已配置本机路径则自动发布，否则选择本地 jar 后自动 上传→备份→停止→启动'))
+        + '点此选择发布方式：'
+        + (localDeployPath(t)
+            ? '本机路径发布，或上传' + (isFe ? '压缩包' : ' jar 包')
+            : '该配置没填本机发布路径，只能上传' + (isFe ? ' zip / 7z 压缩包' : ' jar 包（自定义部署可多选）'))
+        + '；上传后自动 备份→停止→启动'
         + '">一键发布</button>';
       if (isFe) {
         // 前端类型：支持选择本地文件（zip / 单文件）上传发布，也支持手动备份 / 查看历史版本并回滚（无 jar 进程启停）
@@ -1476,27 +1475,8 @@
     renderTargets();
     renderPanel();
     if (act === 'onedeploy') {
-      if (isFe) {
-        // 前端类型：填了本机发布路径就直接发布；没填则让用户选一个 zip / 7z 上传并解压
-        if (!t.frontendPath) {
-          toast('该配置没有本机发布路径，请选择要上传的 zip / 7z 压缩包', 'ok');
-          var zf0 = $('feUploadFile');
-          zf0.value = '';
-          zf0.multiple = false;
-          zf0.click();
-        } else {
-          frontendDeploy(t, null);
-        }
-      } else if (isCustomBackend(t)) {
-        // 自定义部署：不走本机路径发布，直接选择（可多选）jar 包统一上传更新
-        fallbackFilePicker(t);
-      } else if (t.localPath && t.localPath.trim()) {
-        // 若发布配置里已保存「本机路径」，直接用它一键发布（deploy-manager 与 jar 同机时生效）
-        localDeploy(t, t.localPath.trim(), t.restartLocal !== false, null);
-      } else {
-        // 未配置本机路径：走浏览器目录句柄上传（免选文件）；不支持的浏览器退回普通文件选择
-        uploadViaDirHandle(t);
-      }
+      // 先让用户选发布方式：本机路径发布（配置了才出现）还是上传 jar / 压缩包
+      openDeployPicker(t);
     } else if (act === 'upload') {
       // 前端类型选 zip / 单文件，后端类型选 jar（服务端按配置类型分流发布）；自定义部署可多选
       var jf = isFe ? $('feUploadFile') : $('jarFile');
@@ -1526,6 +1506,110 @@
     } else if (act === 'del') {
       deleteTarget(t);
     }
+  }
+
+  // ------------------------------------------------ 一键发布：选择发布方式
+
+  /** 弹窗里正在操作的发布配置 */
+  var deployPickTarget = null;
+
+  /** 「本机路径发布」可用的路径：前端看 frontendPath，后端默认部署看 localPath；自定义多 jar 不走本机路径 */
+  function localDeployPath(t) {
+    if (!t || isCustomBackend(t)) {
+      return '';
+    }
+    var p = t.type === 'frontend' ? t.frontendPath : t.localPath;
+    return (p || '').trim();
+  }
+
+  /**
+   * 一键发布第一步：弹窗选择发布方式。
+   * <ul>
+   *   <li>配置了本机发布路径：两个选项 —— 本机路径发布 / 上传 jar（压缩包）部署；</li>
+   *   <li>没配置本机路径（含自定义多 jar）：只列「上传」这一项，并说明原因。</li>
+   * </ul>
+   */
+  function openDeployPicker(t) {
+    if (!t) { return; }
+    var isFe = t.type === 'frontend';
+    var custom = isCustomBackend(t);
+    var localPath = localDeployPath(t);
+    var opts = [];
+    if (localPath) {
+      opts.push({
+        mode: 'local',
+        ico: '📁',
+        title: '本机路径发布',
+        tag: '免上传选择',
+        path: localPath,
+        desc: isFe
+          ? '直接打包该目录上传，备份后解压到发布目录（部署平台与目录在同一台机器时可用）'
+          : '直接读取本机 jar 上传并发布（部署平台与被发布应用在同一台机器时可用），发布后'
+            + (t.restartLocal === false ? '不重启' : '自动重启')
+      });
+    }
+    opts.push({
+      mode: 'upload',
+      ico: '⬆️',
+      title: isFe ? '上传压缩包部署' : '上传 jar 包部署',
+      desc: isFe
+        ? '选择本地 zip / 7z 压缩包上传，先备份再解压到发布目录'
+        : (custom
+            ? '选择本地 jar 包（可多选），一次上传后统一 备份 → 停止 → 启动'
+            : '选择本地 jar 文件上传，自动完成 备份 → 停止 → 启动')
+    });
+    deployPickTarget = t;
+    $('deployPickTitle').textContent = '发布方式 · ' + (t.name || '未命名');
+    $('deployPickSub').textContent = localPath
+      ? '选择本次用哪种方式发布：'
+      : '该配置没有设置本机发布路径，只能上传文件发布：';
+    $('deployPickHint').textContent = localPath
+      ? ''
+      : (custom
+          ? '自定义部署包含多个 jar，下一步会一次选中全部 jar 上传。'
+          : '如需改用本机路径发布，可在「编辑」里填写本机发布路径后保存。');
+    $('deployPickList').innerHTML = opts.map(function (o) {
+      return '<button type="button" class="deploy-pick" data-mode="' + o.mode + '">'
+        + '<span class="dp-ico">' + o.ico + '</span>'
+        + '<span class="dp-main">'
+        + '<span class="dp-title">' + escapeHtml(o.title)
+        + (o.tag ? '<span class="dp-tag">' + escapeHtml(o.tag) + '</span>' : '') + '</span>'
+        + (o.path ? '<div class="dp-path">' + escapeHtml(o.path) + '</div>' : '')
+        + '<div class="dp-desc">' + escapeHtml(o.desc) + '</div>'
+        + '</span></button>';
+    }).join('');
+    Array.prototype.forEach.call($('deployPickList').querySelectorAll('.deploy-pick'), function (el) {
+      el.onclick = function () { pickDeployMode(el.getAttribute('data-mode')); };
+    });
+    $('deployPickMask').classList.add('show');
+  }
+
+  function closeDeployPicker() {
+    $('deployPickMask').classList.remove('show');
+    deployPickTarget = null;
+  }
+
+  /** 按所选方式执行发布：本机路径走 /local（前端走 /frontend），上传则打开文件选择 */
+  function pickDeployMode(mode) {
+    var t = deployPickTarget;
+    closeDeployPicker();
+    if (!t || !current) { return; }
+    var isFe = t.type === 'frontend';
+    if (mode === 'local') {
+      var path = localDeployPath(t);
+      if (!path) {
+        toast('该配置没有本机发布路径，请改用上传', 'err');
+        return;
+      }
+      if (isFe) {
+        frontendDeploy(t, null);
+      } else {
+        localDeploy(t, path, t.restartLocal !== false, null);
+      }
+      return;
+    }
+    // 上传：前端选 zip / 7z，后端选 jar（自定义部署可多选）
+    fallbackFilePicker(t);
   }
 
   /** 复制发布配置：基于已有配置生成一份同服务器下的新配置，复制成功后自动打开编辑弹窗便于改名 */
@@ -5562,6 +5646,9 @@
     // 导入 / 导出选择弹窗
     $('btnClosePick').onclick = closePickModal;
     $('btnCancelPick').onclick = closePickModal;
+    // 一键发布：选择发布方式弹窗
+    $('btnCloseDeployPick').onclick = closeDeployPicker;
+    $('btnCancelDeployPick').onclick = closeDeployPicker;
     $('btnPickAll').onclick = function () {
       pickCtx.sections.forEach(function (sec) {
         (sec.servers || []).forEach(function (s) { pickCtx.selected[pickKeyOf(s)] = true; });

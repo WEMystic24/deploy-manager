@@ -1,10 +1,10 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Java 发布管理平台</title>
-  <link rel="stylesheet" href="css/style.css?v=18">
+  <link rel="stylesheet" href="css/style.css?v=19">
 </head>
 <body>
 
@@ -636,6 +636,24 @@
   </div>
 </div>
 
+<!-- 一键发布：选择发布方式（本机路径发布 / 上传文件部署） -->
+<div class="modal-mask" id="deployPickMask">
+  <div class="modal modal-deploy-pick">
+    <div class="modal-head">
+      <span id="deployPickTitle">选择发布方式</span>
+      <button id="btnCloseDeployPick">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="deploy-pick-sub" id="deployPickSub"></div>
+      <div class="deploy-pick-list" id="deployPickList"></div>
+      <div class="hint" id="deployPickHint"></div>
+    </div>
+    <div class="modal-foot">
+      <button id="btnCancelDeployPick">取消</button>
+    </div>
+  </div>
+</div>
+
 <!-- 跨服复制发布配置弹窗 -->
 <div class="modal-mask" id="copyToModalMask">
   <div class="modal" style="width:480px">
@@ -925,6 +943,6 @@
   </div>
 </div>
 
-<script src="js/app.js?v=36"></script>
+<script src="js/app.js?v=37"></script>
 </body>
 </html>
