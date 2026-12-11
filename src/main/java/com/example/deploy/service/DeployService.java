@@ -430,9 +430,11 @@ public class DeployService {
             String cleaned = stripArchiveSuffix(current.trim());
             return cleaned.isEmpty() ? current.trim() : cleaned;
         }
-        // 配置里还没有目录（首次上传）：按包内唯一顶层文件夹 → 包名 推导
+        // 配置里还没有目录（首次上传）：按包内唯一顶层文件夹 → 包名 推导，
+        // 同样收敛装饰名（包内是 dist(说明) (1)/ 也要落到 dist）
         if (ShellUtil.isNotBlank(archiveTop) && isSafeFolderName(archiveTop)) {
-            return archiveTop.trim();
+            String root = folderRoot(archiveTop);
+            return (root.isEmpty() || !isSafeFolderName(root)) ? archiveTop.trim() : root;
         }
         if (ShellUtil.isNotBlank(fileName)) {
             // 去掉上传落盘时加的前缀（分片合并产物 final-xxx.zip、时间戳 xxx-xxx.zip）
@@ -442,6 +444,11 @@ public class DeployService {
             // 去掉压缩包后缀：dist.7z.zip（Windows 文件对话框自动补 .zip）要连 .7z 一起去掉，
             // 否则部署子目录会变成 dist.7z，远端包名再拼后缀就成了 dist.7z.zip
             base = stripArchiveSuffix(base);
+            // 先收敛装饰名（dist(说明) (1) → dist），再做非法字符替换，避免留下多余的下划线
+            String root = folderRoot(base);
+            if (!root.isEmpty() && !root.contains("..")) {
+                base = root;
+            }
             base = base.replaceAll("[\\\\/:*?\"<>|\\s]", "_").trim();
             if (!base.isEmpty() && !base.contains("..")) {
                 return base;
@@ -802,7 +809,9 @@ public class DeployService {
             t = System.currentTimeMillis();
             stepStart(task, 2);
             log.info("[发布] 备份旧版本 jar，备份位置: {}", target.effectiveBackupDir());
-            CommandResult backup = exec(session, config, backupScript(target));
+            // 只备份本配置的 jar：配置登记过的 + 本次要传的（不做整目录通配）
+            CommandResult backup = exec(session, config,
+                    backupScript(target, target.deployFolderName(), new ArrayList<String>(jars.keySet())));
             stepDone(task, 2, backup.isSuccess(), backup.getOutput(), t);
             log.info("[发布] 备份结果: {}", backup.getOutput());
 
@@ -2469,7 +2478,7 @@ public class DeployService {
      * 备份文件名为 {@code <原文件名>.<yyyyMMddHHmmss>}，回滚时按 jar 名前缀匹配。
      */
     private String backupScript(DeployTarget t) {
-        return backupScript(t, t == null ? null : t.deployFolderName());
+        return backupScript(t, t == null ? null : t.deployFolderName(), null);
     }
 
     /**
@@ -2477,10 +2486,20 @@ public class DeployService {
      * （手动上传压缩包时子目录可能来自压缩包文件名，配置里还没记录）。
      */
     private String backupScript(DeployTarget t, String folder) {
+        return backupScript(t, folder, null);
+    }
+
+    /**
+     * 发布前备份（后端）：只备份<b>本配置的</b> jar（配置里登记过的 + 本次要上传的），
+     * 不做整目录通配 —— 目录里可能有 agent / 插件等第三方 jar，不该混进历史版本。
+     *
+     * @param extraNames 本次上传的 jar 名（可为空）；与配置里登记的取并集，
+     *                   这样「换包名发布」时旧 jar 也能被备份到
+     */
+    private String backupScript(DeployTarget t, String folder, List<String> extraNames) {
         if ("frontend".equals(t.getType())) {
             return frontendBackupScript(t, folder);
         }
-        String remoteDir = trimSlash(t.getRemoteDir());
         String confDir = trimSlash(t.effectiveConfDir());
         boolean configured = t.hasConfiguredBackupDir();
 
@@ -2494,15 +2513,28 @@ public class DeployService {
             sb.append("CBD=").append(ShellUtil.quote(confDir)).append("\n");
         }
 
-        // 1) 备份旧 jar：发布目录里所有的 *.jar 都备份（不再依赖配置里记过的 jar 名，
-        //    首次使用 / jar 名变化 / 手工放进来的包都能保住旧版本）
+        // 1) 备份旧 jar：配置登记过的 + 本次上传的（并集），逐个按名字备份
+        List<String> names = new ArrayList<String>();
+        for (String n : jarNamesOf(t)) {
+            if (ShellUtil.isNotBlank(n) && !names.contains(n.trim())) {
+                names.add(n.trim());
+            }
+        }
+        if (extraNames != null) {
+            for (String n : extraNames) {
+                if (ShellUtil.isNotBlank(n) && !names.contains(n.trim())) {
+                    names.add(n.trim());
+                }
+            }
+        }
         sb.append("CNT=0\n");
-        sb.append("DIR=").append(ShellUtil.quote(remoteDir)).append("\n");
-        sb.append("for f in \"$DIR\"/*.jar; do\n");
-        sb.append("  [ -f \"$f\" ] || continue\n");
-        sb.append("  b=$(basename \"$f\")\n");
-        sb.append("  cp -p \"$f\" \"$BD/$b.$TS\" && { echo \"已备份为 $b.$TS\"; CNT=$((CNT+1)); }\n");
-        sb.append("done\n");
+        for (String n : names) {
+            sb.append("if [ -f ").append(ShellUtil.quote(t.jarPath(n))).append(" ]; then\n");
+            sb.append("  cp -p ").append(ShellUtil.quote(t.jarPath(n)))
+                    .append(" \"$BD/").append(dq(n)).append(".$TS\"")
+                    .append(" && { echo \"已备份为 ").append(dq(n)).append(".$TS\"; CNT=$((CNT+1)); }\n");
+            sb.append("fi\n");
+        }
         sb.append("if [ $CNT -eq 0 ]; then echo '远程暂无旧版本 jar，跳过 jar 备份'; fi\n");
 
         // 2) 备份 conf 目录里的配置文件（跳过 jar 与已带时间戳的历史备份，避免备份套备份）
